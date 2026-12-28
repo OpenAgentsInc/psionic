@@ -1,10 +1,12 @@
-// Zero-Python C-ABI bundle for `psionic-dragoon-serve` (`DQ8V0001` causal Micro-Dragoon runtime):
+// Zero-Python C-ABI + Coax CUDA compute bundle for `psionic-dragoon-serve` (`DQ8V0001` causal Micro-Dragoon runtime):
 //   - `dragoon-dq8.coax`      : `#authority` `DQ8V0001` header, MatFormer `{1408, 2816}` width, and tensor span admission
 //   - `zealot-bpe.coax`       : `#authority` `zealot-bpe-32k` (`32,768` lossless byte BPE + special harness tokens)
 //   - `@coax/crypto/sha256`   : `#authority` SHA-256 digest verification
+//   - `@coax/compute/mma`     : Pure-Coax `cu_dp4a` Q8 GEMV/GEMM, RMSNorm, Split-Half RoPE, and Flash-GQA kernels
 #load "../lib/dragoon-dq8.coax";
 #load "../lib/zealot-bpe.coax";
 #load "@coax/crypto/sha256.coax";
+#load "@coax/compute/mma.coax";
 
 dq8_sha256_bytes :: (data: [] const u8, out32: [] u8) -> bool #export_c #effects(all) {
     if out32.count < 32 { return false; }
@@ -19,6 +21,912 @@ dq8_sha256_bytes :: (data: [] const u8, out32: [] u8) -> bool #export_c #effects
     return true;
 }
 
+// @DRAGOON_CUDA_BEGIN
+dg_cu_bf16_to_f32 :: (h: u16) -> f32 #effects(all) {
+    return f32_from_bits(cast(u32)h << 16);
+}
+
+dg_cu_f32_to_bf16 :: (f: f32) -> u16 #effects(all) {
+    u := f32_bits(f);
+    u2 := u + cast(u32)0x7fff + ((u >> 16) & cast(u32)1);
+    return cast,trunc(u16)(u2 >> 16);
+}
+
+dg_cu_round_s8_u32 :: (x: f32) -> u32 #effects(all) {
+    v := x;
+    if v > 127.0f32 { v = 127.0f32; }
+    if v < -127.0f32 { v = -127.0f32; }
+    ri := ifx v >= 0.0f32 then cast(int)(v + 0.5f32) else -cast(int)(-v + 0.5f32);
+    return cast,trunc(u32)(ri & 255);
+}
+
+dg_cu_warp_sum_f32 :: (v_in: f32) -> f32 #effects(all) {
+    v := v_in;
+    v += cu_shfl_xor_f32(v, 16);
+    v += cu_shfl_xor_f32(v, 8);
+    v += cu_shfl_xor_f32(v, 4);
+    v += cu_shfl_xor_f32(v, 2);
+    v += cu_shfl_xor_f32(v, 1);
+    return v;
+}
+
+dg_cu_warp_max_f32 :: (v_in: f32) -> f32 #effects(all) {
+    v := v_in;
+    t16 := cu_shfl_xor_f32(v, 16); if t16 > v { v = t16; }
+    t8  := cu_shfl_xor_f32(v, 8);  if t8  > v { v = t8;  }
+    t4  := cu_shfl_xor_f32(v, 4);  if t4  > v { v = t4;  }
+    t2  := cu_shfl_xor_f32(v, 2);  if t2  > v { v = t2;  }
+    t1  := cu_shfl_xor_f32(v, 1);  if t1  > v { v = t1;  }
+    return v;
+}
+
+dg_cu_halfwarp_sum_s32 :: (v_in: s32) -> s32 #effects(all) {
+    v := v_in;
+    v += cu_shfl_xor_s32(v, 8);
+    v += cu_shfl_xor_s32(v, 4);
+    v += cu_shfl_xor_s32(v, 2);
+    v += cu_shfl_xor_s32(v, 1);
+    return v;
+}
+
+dg_cu_s8_from_packed :: (packed: u32, byte_idx: int) -> f32 #effects(all) {
+    raw := cast(int)((packed >> cast(u32)(byte_idx * 8)) & cast(u32)255);
+    sb := ifx raw >= 128 then raw - 256 else raw;
+    return f32(sb);
+}
+
+// 1. Token embedding dequant: items = n_toks * 256 (each item unpacks 4 int8 dims of D=1024).
+dg_cu_embed :: (
+    item: int, n_toks: int,
+    tok_ids: []s32, emb_scales: []f32, emb_u32: []u32, h_out: []f32
+) #export_c #effects(all) {
+    total := n_toks * 256;
+    if item < total {
+        t := item >> 8;
+        d4 := item & 255;
+        id := cast(int)tok_ids[t];
+        if id < 0 || id >= 32768 { id = 32738; }
+        sc := emb_scales[id];
+        pk := emb_u32[id * 256 + d4];
+        obase := t * 1024 + d4 * 4;
+        h_out[obase]     = sc * dg_cu_s8_from_packed(pk, 0);
+        h_out[obase + 1] = sc * dg_cu_s8_from_packed(pk, 1);
+        h_out[obase + 2] = sc * dg_cu_s8_from_packed(pk, 2);
+        h_out[obase + 3] = sc * dg_cu_s8_from_packed(pk, 3);
+    }
+}
+
+// 2. Per-token RMSNorm (D multiple of 32): pc_launch_warps with warps = n_toks.
+dg_cu_rmsnorm :: (
+    item: int, n_toks: int, dim: int, eps: f32,
+    x: []f32, w: []f32, out: []f32
+) #export_c #effects(all) {
+    if item < n_toks {
+        base := item * dim;
+        steps := dim >> 5;
+        for lane: 0..<32 {
+            ss: f32 = 0.0f32;
+            for s: 0..<steps {
+                v := x[base + s * 32 + lane];
+                ss += v * v;
+            }
+            tot := dg_cu_warp_sum_f32(ss);
+            inv := 1.0f32 / sqrt(tot / f32(dim) + eps);
+            for s: 0..<steps {
+                idx := s * 32 + lane;
+                out[base + idx] = x[base + idx] * inv * w[idx];
+            }
+        }
+    }
+}
+
+// 3. Block-64 dynamic activation quantizer: pc_launch_warps with warps = n_toks * nb.
+dg_cu_quant_vec :: (
+    item: int, total_blks: int, nb: int, in_stride: int, in_col_off: int, use_wscale: int,
+    x: []f32, w_scale: []f32, q_i8x4: []u32, q_sx: []f32
+) #export_c #effects(all) {
+    if item < total_blks {
+        t := item / nb;
+        b := item - t * nb;
+        xbase := t * in_stride + in_col_off + b * 64;
+        sbase := in_col_off + b * 64;
+        for lane: 0..<32 {
+            v0: f32 = 0.0f32; v1: f32 = 0.0f32; v2: f32 = 0.0f32; v3: f32 = 0.0f32;
+            lmax: f32 = 0.0f32;
+            if lane < 16 {
+                xo := xbase + lane * 4;
+                if use_wscale != 0 {
+                    so := sbase + lane * 4;
+                    v0 = x[xo]     * w_scale[so];
+                    v1 = x[xo + 1] * w_scale[so + 1];
+                    v2 = x[xo + 2] * w_scale[so + 2];
+                    v3 = x[xo + 3] * w_scale[so + 3];
+                } else {
+                    v0 = x[xo];
+                    v1 = x[xo + 1];
+                    v2 = x[xo + 2];
+                    v3 = x[xo + 3];
+                }
+                a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+                m01 := ifx a0 > a1 then a0 else a1;
+                m23 := ifx a2 > a3 then a2 else a3;
+                lmax = ifx m01 > m23 then m01 else m23;
+            }
+            amax := dg_cu_warp_max_f32(lmax);
+            sx := amax * (1.0f32 / 127.0f32);
+            inv := ifx amax > 1.0e-30f32 then (127.0f32 / amax) else 0.0f32;
+            if lane == 0 { q_sx[item] = sx; }
+            if lane < 16 {
+                b0 := dg_cu_round_s8_u32(v0 * inv);
+                b1 := dg_cu_round_s8_u32(v1 * inv);
+                b2 := dg_cu_round_s8_u32(v2 * inv);
+                b3 := dg_cu_round_s8_u32(v3 * inv);
+                q_i8x4[item * 16 + lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            }
+        }
+    }
+}
+
+// 4. Coalesced cu_dp4a Q8 GEMV / 4-token-tiled GEMM:
+//    pc_launch_warps with warps = rows * ((n_toks + 3) >> 2).
+dg_cu_gemm_q8 :: (
+    item: int, rows: int, n_toks: int, nb: int, out_stride: int, accum: int, use_row_scale: int,
+    q_i8x4: []u32, q_sx: []f32, wt_i8x4: []u32, row_scale: []f32, out: []f32
+) #export_c #effects(all) {
+    t_groups := (n_toks + 3) >> 2;
+    total_warps := rows * t_groups;
+    if item < total_warps {
+        pairs := (nb + 1) >> 1;
+        if n_toks == 1 {
+            row_u32 := item * nb * 16;
+            for lane: 0..<32 {
+                half := lane >> 4;
+                sub  := lane & 15;
+                acc: f32 = 0.0f32;
+                for p: 0..<pairs {
+                    b := p * 2 + half;
+                    dot: s32 = 0;
+                    sx: f32 = 0.0f32;
+                    if b < nb {
+                        wq := wt_i8x4[row_u32 + b * 16 + sub];
+                        xq := q_i8x4[b * 16 + sub];
+                        dot = cu_dp4a(wq, xq, 0);
+                        sx = q_sx[b];
+                    }
+                    bdot := dg_cu_halfwarp_sum_s32(dot);
+                    acc += sx * f32(bdot);
+                }
+                tot := acc + cu_shfl_xor_f32(acc, 16);
+                if lane == 0 {
+                    res := ifx use_row_scale != 0 then (tot * row_scale[item]) else tot;
+                    if accum != 0 { out[item] = out[item] + res; } else { out[item] = res; }
+                }
+            }
+        } else {
+            grp := item / rows;
+            row := item - grp * rows;
+            t0  := grp * 4;
+            row_u32 := row * nb * 16;
+            q_tok_u32 := nb * 16;
+            for lane: 0..<32 {
+                half := lane >> 4;
+                sub  := lane & 15;
+                a0: f32 = 0.0f32; a1: f32 = 0.0f32; a2: f32 = 0.0f32; a3: f32 = 0.0f32;
+                for p: 0..<pairs {
+                    b := p * 2 + half;
+                    d0: s32 = 0; d1: s32 = 0; d2: s32 = 0; d3: s32 = 0;
+                    s0: f32 = 0.0f32; s1: f32 = 0.0f32; s2: f32 = 0.0f32; s3: f32 = 0.0f32;
+                    if b < nb {
+                        wq := wt_i8x4[row_u32 + b * 16 + sub];
+                        boff := b * 16 + sub;
+                        d0 = cu_dp4a(wq, q_i8x4[t0 * q_tok_u32 + boff], 0);
+                        s0 = q_sx[t0 * nb + b];
+                        if t0 + 1 < n_toks {
+                            d1 = cu_dp4a(wq, q_i8x4[(t0 + 1) * q_tok_u32 + boff], 0);
+                            s1 = q_sx[(t0 + 1) * nb + b];
+                        }
+                        if t0 + 2 < n_toks {
+                            d2 = cu_dp4a(wq, q_i8x4[(t0 + 2) * q_tok_u32 + boff], 0);
+                            s2 = q_sx[(t0 + 2) * nb + b];
+                        }
+                        if t0 + 3 < n_toks {
+                            d3 = cu_dp4a(wq, q_i8x4[(t0 + 3) * q_tok_u32 + boff], 0);
+                            s3 = q_sx[(t0 + 3) * nb + b];
+                        }
+                    }
+                    a0 += s0 * f32(dg_cu_halfwarp_sum_s32(d0));
+                    a1 += s1 * f32(dg_cu_halfwarp_sum_s32(d1));
+                    a2 += s2 * f32(dg_cu_halfwarp_sum_s32(d2));
+                    a3 += s3 * f32(dg_cu_halfwarp_sum_s32(d3));
+                }
+                r0 := a0 + cu_shfl_xor_f32(a0, 16);
+                r1 := a1 + cu_shfl_xor_f32(a1, 16);
+                r2 := a2 + cu_shfl_xor_f32(a2, 16);
+                r3 := a3 + cu_shfl_xor_f32(a3, 16);
+                if lane == 0 {
+                    rsc := ifx use_row_scale != 0 then row_scale[row] else 1.0f32;
+                    v0 := r0 * rsc; v1 := r1 * rsc; v2 := r2 * rsc; v3 := r3 * rsc;
+                    o0 := t0 * out_stride + row;
+                    if accum != 0 { out[o0] = out[o0] + v0; } else { out[o0] = v0; }
+                    if t0 + 1 < n_toks {
+                        o1 := (t0 + 1) * out_stride + row;
+                        if accum != 0 { out[o1] = out[o1] + v1; } else { out[o1] = v1; }
+                    }
+                    if t0 + 2 < n_toks {
+                        o2 := (t0 + 2) * out_stride + row;
+                        if accum != 0 { out[o2] = out[o2] + v2; } else { out[o2] = v2; }
+                    }
+                    if t0 + 3 < n_toks {
+                        o3 := (t0 + 3) * out_stride + row;
+                        if accum != 0 { out[o3] = out[o3] + v3; } else { out[o3] = v3; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 5. Q/K Head RMSNorm (D=64) + Split-Half RoPE + BF16 KV Cache Write:
+//    pc_launch_warps with warps = n_toks * 20 (16 Q heads + 4 KV heads per token).
+dg_cu_qk_norm_rope_kv :: (
+    item: int, n_toks: int, use_pos_buf: int, pos0: int, kv_layer_off: int, eps: f32,
+    pos_buf: []s32,
+    q_buf: []f32, k_buf: []f32, v_buf: []f32,
+    rms_q: []f32, rms_k: []f32, cos_tab: []f32, sin_tab: []f32,
+    k_cache: []u16, v_cache: []u16
+) #export_c #effects(all) {
+    total := n_toks * 20;
+    if item < total {
+        t := item / 20;
+        h := item - t * 20;
+        base_pos := ifx use_pos_buf == 0 then pos0 else cast(int)pos_buf[0];
+        pos := base_pos + t;
+        cs_off := pos * 32;
+        if h < 16 {
+            qbase := t * 1024 + h * 64;
+            for lane: 0..<32 {
+                q1 := q_buf[qbase + lane];
+                q2 := q_buf[qbase + 32 + lane];
+                ss := dg_cu_warp_sum_f32(q1 * q1 + q2 * q2);
+                inv := 1.0f32 / sqrt(ss * (1.0f32 / 64.0f32) + eps);
+                n1 := q1 * inv * rms_q[lane];
+                n2 := q2 * inv * rms_q[32 + lane];
+                co := cos_tab[cs_off + lane];
+                si := sin_tab[cs_off + lane];
+                q_buf[qbase + lane]      = n1 * co - n2 * si;
+                q_buf[qbase + 32 + lane] = n2 * co + n1 * si;
+            }
+        } else {
+            kvh := h - 16;
+            kbase := t * 256 + kvh * 64;
+            kv_dst := kv_layer_off + pos * 256 + kvh * 64;
+            for lane: 0..<32 {
+                k1 := k_buf[kbase + lane];
+                k2 := k_buf[kbase + 32 + lane];
+                ss := dg_cu_warp_sum_f32(k1 * k1 + k2 * k2);
+                inv := 1.0f32 / sqrt(ss * (1.0f32 / 64.0f32) + eps);
+                n1 := k1 * inv * rms_k[lane];
+                n2 := k2 * inv * rms_k[32 + lane];
+                co := cos_tab[cs_off + lane];
+                si := sin_tab[cs_off + lane];
+                rk1 := n1 * co - n2 * si;
+                rk2 := n2 * co + n1 * si;
+                k_cache[kv_dst + lane]      = dg_cu_f32_to_bf16(rk1);
+                k_cache[kv_dst + 32 + lane] = dg_cu_f32_to_bf16(rk2);
+                v_cache[kv_dst + lane]      = dg_cu_f32_to_bf16(v_buf[kbase + lane]);
+                v_cache[kv_dst + 32 + lane] = dg_cu_f32_to_bf16(v_buf[kbase + 32 + lane]);
+            }
+        }
+    }
+}
+
+// 6. Causal Online-Softmax GQA (16 Q heads -> 4 KV heads, head_dim=64):
+//    pc_launch_warps with warps = n_toks * 16.
+dg_cu_gqa_attn :: (
+    item: int, n_toks: int, use_pos_buf: int, pos0: int, kv_layer_off: int, attn_scale: f32,
+    pos_buf: []s32,
+    q_buf: []f32, k_cache: []u16, v_cache: []u16, att_out: []f32
+) #export_c #effects(all) {
+    total := n_toks * 16;
+    if item < total {
+        t := item >> 4;
+        hd := item & 15;
+        kvh := hd >> 2;
+        base_pos := ifx use_pos_buf == 0 then pos0 else cast(int)pos_buf[0];
+        pos := base_pos + t;
+        seq_len := pos + 1;
+        qbase := t * 1024 + hd * 64;
+        kv_hbase := kvh * 64;
+        for lane: 0..<32 {
+            q0 := q_buf[qbase + lane];
+            q1 := q_buf[qbase + 32 + lane];
+            m_val: f32 = -1.0e30f32;
+            l_sum: f32 = 0.0f32;
+            o0: f32 = 0.0f32;
+            o1: f32 = 0.0f32;
+            for sp: 0..<seq_len {
+                koff := kv_layer_off + sp * 256 + kv_hbase;
+                k0 := dg_cu_bf16_to_f32(k_cache[koff + lane]);
+                k1 := dg_cu_bf16_to_f32(k_cache[koff + 32 + lane]);
+                sc := dg_cu_warp_sum_f32(q0 * k0 + q1 * k1) * attn_scale;
+                m_new := ifx sc > m_val then sc else m_val;
+                alpha := exp(m_val - m_new);
+                beta  := exp(sc - m_new);
+                l_sum = l_sum * alpha + beta;
+                v0 := dg_cu_bf16_to_f32(v_cache[koff + lane]);
+                v1 := dg_cu_bf16_to_f32(v_cache[koff + 32 + lane]);
+                o0 = o0 * alpha + beta * v0;
+                o1 = o1 * alpha + beta * v1;
+                m_val = m_new;
+            }
+            inv_l := ifx l_sum > 0.0f32 then (1.0f32 / l_sum) else 0.0f32;
+            att_out[qbase + lane]      = o0 * inv_l;
+            att_out[qbase + 32 + lane] = o1 * inv_l;
+        }
+    }
+}
+
+// 6b. Flash-Decoding 16-way Split-K GQA for T=1 decode:
+//     pc_launch_warps with warps = 256 (16 Q heads * 16 contiguous KV splits).
+dg_cu_gqa_splitk :: (
+    item: int, use_pos_buf: int, pos0: int, kv_layer_off: int, attn_scale: f32,
+    pos_buf: []s32,
+    q_buf: []f32, k_cache: []u16, v_cache: []u16,
+    part_ml: []f32, part_o: []f32
+) #export_c #effects(all) {
+    if item < 256 {
+        hd := item >> 4;
+        sp_idx := item & 15;
+        kvh := hd >> 2;
+        pos := ifx use_pos_buf == 0 then pos0 else cast(int)pos_buf[0];
+        seq_len := pos + 1;
+        chunk := (seq_len + 15) >> 4;
+        sp0 := sp_idx * chunk;
+        sp1 := sp0 + chunk;
+        if sp1 > seq_len { sp1 = seq_len; }
+        qbase := hd * 64;
+        kv_hbase := kvh * 64;
+        obase := item * 64;
+        for lane: 0..<32 {
+            q0 := q_buf[qbase + lane];
+            q1 := q_buf[qbase + 32 + lane];
+            m_val: f32 = -1.0e30f32;
+            l_sum: f32 = 0.0f32;
+            o0: f32 = 0.0f32;
+            o1: f32 = 0.0f32;
+            if sp0 < sp1 {
+                for sp: sp0..<sp1 {
+                    koff := kv_layer_off + sp * 256 + kv_hbase;
+                    k0 := dg_cu_bf16_to_f32(k_cache[koff + lane]);
+                    k1 := dg_cu_bf16_to_f32(k_cache[koff + 32 + lane]);
+                    sc := dg_cu_warp_sum_f32(q0 * k0 + q1 * k1) * attn_scale;
+                    m_new := ifx sc > m_val then sc else m_val;
+                    alpha := exp(m_val - m_new);
+                    beta  := exp(sc - m_new);
+                    l_sum = l_sum * alpha + beta;
+                    v0 := dg_cu_bf16_to_f32(v_cache[koff + lane]);
+                    v1 := dg_cu_bf16_to_f32(v_cache[koff + 32 + lane]);
+                    o0 = o0 * alpha + beta * v0;
+                    o1 = o1 * alpha + beta * v1;
+                    m_val = m_new;
+                }
+            }
+            if lane == 0 {
+                part_ml[item * 2]     = m_val;
+                part_ml[item * 2 + 1] = l_sum;
+            }
+            part_o[obase + lane]      = o0;
+            part_o[obase + 32 + lane] = o1;
+        }
+    }
+}
+
+// 6c. Flash-Decoding 16-split online-softmax reducer: pc_launch_warps with warps = 16.
+dg_cu_gqa_reduce :: (
+    item: int, part_ml: []f32, part_o: []f32, att_out: []f32
+) #export_c #effects(all) {
+    if item < 16 {
+        qbase := item * 64;
+        for lane: 0..<32 {
+            m_acc: f32 = -1.0e30f32;
+            l_acc: f32 = 0.0f32;
+            o0: f32 = 0.0f32;
+            o1: f32 = 0.0f32;
+            for sp_idx: 0..<16 {
+                pitem := item * 16 + sp_idx;
+                ls := part_ml[pitem * 2 + 1];
+                if ls > 0.0f32 {
+                    ms := part_ml[pitem * 2];
+                    m_new := ifx ms > m_acc then ms else m_acc;
+                    alpha := exp(m_acc - m_new);
+                    beta  := exp(ms - m_new);
+                    l_acc = l_acc * alpha + ls * beta;
+                    pbase := pitem * 64;
+                    o0 = o0 * alpha + part_o[pbase + lane] * beta;
+                    o1 = o1 * alpha + part_o[pbase + 32 + lane] * beta;
+                    m_acc = m_new;
+                }
+            }
+            inv_l := ifx l_acc > 0.0f32 then (1.0f32 / l_acc) else 0.0f32;
+            att_out[qbase + lane]      = o0 * inv_l;
+            att_out[qbase + 32 + lane] = o1 * inv_l;
+        }
+    }
+}
+
+// 7. SwiGLU activation: pc_launch with items = n_toks * ffn_width.
+dg_cu_swiglu :: (
+    item: int, n_toks: int, ffn_width: int, ff_stride: int,
+    g_buf: []f32, u_buf: []f32
+) #export_c #effects(all) {
+    total := n_toks * ffn_width;
+    if item < total {
+        t := item / ffn_width;
+        j := item - t * ffn_width;
+        idx := t * ff_stride + j;
+        gv := g_buf[idx];
+        sig := ifx gv >= 0.0f32 then (1.0f32 / (1.0f32 + exp(-gv))) else (exp(gv) / (1.0f32 + exp(gv)));
+        g_buf[idx] = (gv * sig) * u_buf[idx];
+    }
+}
+
+// 7b. Parallel Fused RMSNorm + 3x Q/K/V SmoothQuant (nb=16): pc_launch_warps with warps = n_toks * 16.
+dg_cu_quant_qkv :: (
+    item: int, total_blks: int, eps: f32,
+    h_in: []f32, rms_w: []f32, sc_q: []f32, sc_k: []f32, sc_v: []f32,
+    qq_i8x4: []u32, qq_sx: []f32, qk_i8x4: []u32, qk_sx: []f32, qv_i8x4: []u32, qv_sx: []f32
+) #export_c #effects(all) {
+    if item < total_blks {
+        t := item >> 4;
+        b := item & 15;
+        hbase := t * 1024;
+        xbase := hbase + b * 64;
+        sbase := b * 64;
+        for lane: 0..<32 {
+            ss: f32 = 0.0f32;
+            for s: 0..<32 {
+                hv := h_in[hbase + s * 32 + lane];
+                ss += hv * hv;
+            }
+            rms_inv := 1.0f32 / sqrt(dg_cu_warp_sum_f32(ss) * (1.0f32 / 1024.0f32) + eps);
+            q0: f32 = 0.0f32; q1: f32 = 0.0f32; q2: f32 = 0.0f32; q3: f32 = 0.0f32;
+            k0: f32 = 0.0f32; k1: f32 = 0.0f32; k2: f32 = 0.0f32; k3: f32 = 0.0f32;
+            v0: f32 = 0.0f32; v1: f32 = 0.0f32; v2: f32 = 0.0f32; v3: f32 = 0.0f32;
+            mq: f32 = 0.0f32; mk: f32 = 0.0f32; mv: f32 = 0.0f32;
+            if lane < 16 {
+                xo := xbase + lane * 4;
+                so := sbase + lane * 4;
+                n0 := h_in[xo]     * rms_inv * rms_w[so];
+                n1 := h_in[xo + 1] * rms_inv * rms_w[so + 1];
+                n2 := h_in[xo + 2] * rms_inv * rms_w[so + 2];
+                n3 := h_in[xo + 3] * rms_inv * rms_w[so + 3];
+                q0 = n0 * sc_q[so]; q1 = n1 * sc_q[so + 1]; q2 = n2 * sc_q[so + 2]; q3 = n3 * sc_q[so + 3];
+                k0 = n0 * sc_k[so]; k1 = n1 * sc_k[so + 1]; k2 = n2 * sc_k[so + 2]; k3 = n3 * sc_k[so + 3];
+                v0 = n0 * sc_v[so]; v1 = n1 * sc_v[so + 1]; v2 = n2 * sc_v[so + 2]; v3 = n3 * sc_v[so + 3];
+                aq01 := ifx abs(q0) > abs(q1) then abs(q0) else abs(q1);
+                aq23 := ifx abs(q2) > abs(q3) then abs(q2) else abs(q3);
+                mq = ifx aq01 > aq23 then aq01 else aq23;
+                ak01 := ifx abs(k0) > abs(k1) then abs(k0) else abs(k1);
+                ak23 := ifx abs(k2) > abs(k3) then abs(k2) else abs(k3);
+                mk = ifx ak01 > ak23 then ak01 else ak23;
+                av01 := ifx abs(v0) > abs(v1) then abs(v0) else abs(v1);
+                av23 := ifx abs(v2) > abs(v3) then abs(v2) else abs(v3);
+                mv = ifx av01 > av23 then av01 else av23;
+            }
+            amax_q := dg_cu_warp_max_f32(mq);
+            amax_k := dg_cu_warp_max_f32(mk);
+            amax_v := dg_cu_warp_max_f32(mv);
+            inv_q := ifx amax_q > 1.0e-30f32 then (127.0f32 / amax_q) else 0.0f32;
+            inv_k := ifx amax_k > 1.0e-30f32 then (127.0f32 / amax_k) else 0.0f32;
+            inv_v := ifx amax_v > 1.0e-30f32 then (127.0f32 / amax_v) else 0.0f32;
+            if lane == 0 {
+                qq_sx[item] = amax_q * (1.0f32 / 127.0f32);
+                qk_sx[item] = amax_k * (1.0f32 / 127.0f32);
+                qv_sx[item] = amax_v * (1.0f32 / 127.0f32);
+            }
+            if lane < 16 {
+                po := item * 16 + lane;
+                qq_i8x4[po] = dg_cu_round_s8_u32(q0 * inv_q) | (dg_cu_round_s8_u32(q1 * inv_q) << 8) | (dg_cu_round_s8_u32(q2 * inv_q) << 16) | (dg_cu_round_s8_u32(q3 * inv_q) << 24);
+                qk_i8x4[po] = dg_cu_round_s8_u32(k0 * inv_k) | (dg_cu_round_s8_u32(k1 * inv_k) << 8) | (dg_cu_round_s8_u32(k2 * inv_k) << 16) | (dg_cu_round_s8_u32(k3 * inv_k) << 24);
+                qv_i8x4[po] = dg_cu_round_s8_u32(v0 * inv_v) | (dg_cu_round_s8_u32(v1 * inv_v) << 8) | (dg_cu_round_s8_u32(v2 * inv_v) << 16) | (dg_cu_round_s8_u32(v3 * inv_v) << 24);
+            }
+        }
+    }
+}
+
+// 7c. Fused Q+K+V GEMM (1024 + 256 + 256 = 1536 rows, nb=16): pc_launch_warps with warps = 1536 * ((n_toks + 3) >> 2).
+dg_cu_gemm_qkv :: (
+    item: int, n_toks: int,
+    qq_i8x4: []u32, qq_sx: []f32, qk_i8x4: []u32, qk_sx: []f32, qv_i8x4: []u32, qv_sx: []f32,
+    wt_q: []u32, wt_k: []u32, wt_v: []u32,
+    q_out: []f32, k_out: []f32, v_out: []f32
+) #export_c #effects(all) {
+    if n_toks == 1 {
+        if item < 1536 {
+            part := ifx item < 1024 then 0 else (ifx item < 1280 then 1 else 2);
+            row := ifx part == 0 then item else (ifx part == 1 then item - 1024 else item - 1280);
+            row_u32 := row * 256;
+            for lane: 0..<32 {
+                half := lane >> 4;
+                sub  := lane & 15;
+                a0: f32 = 0.0f32;
+                for p: 0..<8 {
+                    b := p * 2 + half;
+                    boff := b * 16 + sub;
+                    wq := ifx part == 0 then wt_q[row_u32 + boff] else (ifx part == 1 then wt_k[row_u32 + boff] else wt_v[row_u32 + boff]);
+                    xq0 := ifx part == 0 then qq_i8x4[boff] else (ifx part == 1 then qk_i8x4[boff] else qv_i8x4[boff]);
+                    s0  := ifx part == 0 then qq_sx[b] else (ifx part == 1 then qk_sx[b] else qv_sx[b]);
+                    a0 += s0 * f32(dg_cu_halfwarp_sum_s32(cu_dp4a(wq, xq0, 0)));
+                }
+                r0 := a0 + cu_shfl_xor_f32(a0, 16);
+                if lane == 0 {
+                    if part == 0 { q_out[row] = r0; }
+                    else if part == 1 { k_out[row] = r0; }
+                    else { v_out[row] = r0; }
+                }
+            }
+        }
+    } else {
+        t_groups := (n_toks + 3) >> 2;
+        if item < 1536 * t_groups {
+            grp := item / 1536;
+            r_all := item - grp * 1536;
+            t0 := grp * 4;
+            part := ifx r_all < 1024 then 0 else (ifx r_all < 1280 then 1 else 2);
+            row := ifx part == 0 then r_all else (ifx part == 1 then r_all - 1024 else r_all - 1280);
+            ostride := ifx part == 0 then 1024 else 256;
+            row_u32 := row * 256;
+            for lane: 0..<32 {
+                half := lane >> 4;
+                sub  := lane & 15;
+                a0: f32 = 0.0f32; a1: f32 = 0.0f32; a2: f32 = 0.0f32; a3: f32 = 0.0f32;
+                for p: 0..<8 {
+                    b := p * 2 + half;
+                    boff := b * 16 + sub;
+                    wq := ifx part == 0 then wt_q[row_u32 + boff] else (ifx part == 1 then wt_k[row_u32 + boff] else wt_v[row_u32 + boff]);
+                    xq0 := ifx part == 0 then qq_i8x4[t0 * 256 + boff] else (ifx part == 1 then qk_i8x4[t0 * 256 + boff] else qv_i8x4[t0 * 256 + boff]);
+                    s0  := ifx part == 0 then qq_sx[t0 * 16 + b] else (ifx part == 1 then qk_sx[t0 * 16 + b] else qv_sx[t0 * 16 + b]);
+                    a0 += s0 * f32(dg_cu_halfwarp_sum_s32(cu_dp4a(wq, xq0, 0)));
+                    d1: s32 = 0; s1: f32 = 0.0f32;
+                    d2: s32 = 0; s2: f32 = 0.0f32;
+                    d3: s32 = 0; s3: f32 = 0.0f32;
+                    if t0 + 1 < n_toks {
+                        xq1 := ifx part == 0 then qq_i8x4[(t0 + 1) * 256 + boff] else (ifx part == 1 then qk_i8x4[(t0 + 1) * 256 + boff] else qv_i8x4[(t0 + 1) * 256 + boff]);
+                        s1 = ifx part == 0 then qq_sx[(t0 + 1) * 16 + b] else (ifx part == 1 then qk_sx[(t0 + 1) * 16 + b] else qv_sx[(t0 + 1) * 16 + b]);
+                        d1 = cu_dp4a(wq, xq1, 0);
+                    }
+                    if t0 + 2 < n_toks {
+                        xq2 := ifx part == 0 then qq_i8x4[(t0 + 2) * 256 + boff] else (ifx part == 1 then qk_i8x4[(t0 + 2) * 256 + boff] else qv_i8x4[(t0 + 2) * 256 + boff]);
+                        s2 = ifx part == 0 then qq_sx[(t0 + 2) * 16 + b] else (ifx part == 1 then qk_sx[(t0 + 2) * 16 + b] else qv_sx[(t0 + 2) * 16 + b]);
+                        d2 = cu_dp4a(wq, xq2, 0);
+                    }
+                    if t0 + 3 < n_toks {
+                        xq3 := ifx part == 0 then qq_i8x4[(t0 + 3) * 256 + boff] else (ifx part == 1 then qk_i8x4[(t0 + 3) * 256 + boff] else qv_i8x4[(t0 + 3) * 256 + boff]);
+                        s3 = ifx part == 0 then qq_sx[(t0 + 3) * 16 + b] else (ifx part == 1 then qk_sx[(t0 + 3) * 16 + b] else qv_sx[(t0 + 3) * 16 + b]);
+                        d3 = cu_dp4a(wq, xq3, 0);
+                    }
+                    a1 += s1 * f32(dg_cu_halfwarp_sum_s32(d1));
+                    a2 += s2 * f32(dg_cu_halfwarp_sum_s32(d2));
+                    a3 += s3 * f32(dg_cu_halfwarp_sum_s32(d3));
+                }
+                r0 := a0 + cu_shfl_xor_f32(a0, 16);
+                r1 := a1 + cu_shfl_xor_f32(a1, 16);
+                r2 := a2 + cu_shfl_xor_f32(a2, 16);
+                r3 := a3 + cu_shfl_xor_f32(a3, 16);
+                if lane == 0 {
+                    if part == 0 {
+                        q_out[t0 * ostride + row] = r0;
+                        if t0 + 1 < n_toks { q_out[(t0 + 1) * ostride + row] = r1; }
+                        if t0 + 2 < n_toks { q_out[(t0 + 2) * ostride + row] = r2; }
+                        if t0 + 3 < n_toks { q_out[(t0 + 3) * ostride + row] = r3; }
+                    } else if part == 1 {
+                        k_out[t0 * ostride + row] = r0;
+                        if t0 + 1 < n_toks { k_out[(t0 + 1) * ostride + row] = r1; }
+                        if t0 + 2 < n_toks { k_out[(t0 + 2) * ostride + row] = r2; }
+                        if t0 + 3 < n_toks { k_out[(t0 + 3) * ostride + row] = r3; }
+                    } else {
+                        v_out[t0 * ostride + row] = r0;
+                        if t0 + 1 < n_toks { v_out[(t0 + 1) * ostride + row] = r1; }
+                        if t0 + 2 < n_toks { v_out[(t0 + 2) * ostride + row] = r2; }
+                        if t0 + 3 < n_toks { v_out[(t0 + 3) * ostride + row] = r3; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 7d. Parallel Fused RMSNorm + 2x Gate/Up SmoothQuant (nb=16): pc_launch_warps with warps = n_toks * 16.
+dg_cu_quant_gu :: (
+    item: int, total_blks: int, eps: f32,
+    h_in: []f32, rms_w: []f32, sc_g: []f32, sc_u: []f32,
+    qg_i8x4: []u32, qg_sx: []f32, qu_i8x4: []u32, qu_sx: []f32
+) #export_c #effects(all) {
+    if item < total_blks {
+        t := item >> 4;
+        b := item & 15;
+        hbase := t * 1024;
+        xbase := hbase + b * 64;
+        sbase := b * 64;
+        for lane: 0..<32 {
+            ss: f32 = 0.0f32;
+            for s: 0..<32 {
+                hv := h_in[hbase + s * 32 + lane];
+                ss += hv * hv;
+            }
+            rms_inv := 1.0f32 / sqrt(dg_cu_warp_sum_f32(ss) * (1.0f32 / 1024.0f32) + eps);
+            g0: f32 = 0.0f32; g1: f32 = 0.0f32; g2: f32 = 0.0f32; g3: f32 = 0.0f32;
+            u0: f32 = 0.0f32; u1: f32 = 0.0f32; u2: f32 = 0.0f32; u3: f32 = 0.0f32;
+            mg: f32 = 0.0f32; mu: f32 = 0.0f32;
+            if lane < 16 {
+                xo := xbase + lane * 4;
+                so := sbase + lane * 4;
+                n0 := h_in[xo]     * rms_inv * rms_w[so];
+                n1 := h_in[xo + 1] * rms_inv * rms_w[so + 1];
+                n2 := h_in[xo + 2] * rms_inv * rms_w[so + 2];
+                n3 := h_in[xo + 3] * rms_inv * rms_w[so + 3];
+                g0 = n0 * sc_g[so]; g1 = n1 * sc_g[so + 1]; g2 = n2 * sc_g[so + 2]; g3 = n3 * sc_g[so + 3];
+                u0 = n0 * sc_u[so]; u1 = n1 * sc_u[so + 1]; u2 = n2 * sc_u[so + 2]; u3 = n3 * sc_u[so + 3];
+                ag01 := ifx abs(g0) > abs(g1) then abs(g0) else abs(g1);
+                ag23 := ifx abs(g2) > abs(g3) then abs(g2) else abs(g3);
+                mg = ifx ag01 > ag23 then ag01 else ag23;
+                au01 := ifx abs(u0) > abs(u1) then abs(u0) else abs(u1);
+                au23 := ifx abs(u2) > abs(u3) then abs(u2) else abs(u3);
+                mu = ifx au01 > au23 then au01 else au23;
+            }
+            amax_g := dg_cu_warp_max_f32(mg);
+            amax_u := dg_cu_warp_max_f32(mu);
+            inv_g := ifx amax_g > 1.0e-30f32 then (127.0f32 / amax_g) else 0.0f32;
+            inv_u := ifx amax_u > 1.0e-30f32 then (127.0f32 / amax_u) else 0.0f32;
+            if lane == 0 {
+                qg_sx[item] = amax_g * (1.0f32 / 127.0f32);
+                qu_sx[item] = amax_u * (1.0f32 / 127.0f32);
+            }
+            if lane < 16 {
+                po := item * 16 + lane;
+                qg_i8x4[po] = dg_cu_round_s8_u32(g0 * inv_g) | (dg_cu_round_s8_u32(g1 * inv_g) << 8) | (dg_cu_round_s8_u32(g2 * inv_g) << 16) | (dg_cu_round_s8_u32(g3 * inv_g) << 24);
+                qu_i8x4[po] = dg_cu_round_s8_u32(u0 * inv_u) | (dg_cu_round_s8_u32(u1 * inv_u) << 8) | (dg_cu_round_s8_u32(u2 * inv_u) << 16) | (dg_cu_round_s8_u32(u3 * inv_u) << 24);
+            }
+        }
+    }
+}
+
+// 7e. Fused Gate+Up GEMM (2 * ffn_width rows, nb=16): pc_launch_warps with warps = (2 * ffn_width) * ((n_toks + 3) >> 2).
+dg_cu_gemm_gu :: (
+    item: int, ffn_width: int, n_toks: int,
+    qg_i8x4: []u32, qg_sx: []f32, qu_i8x4: []u32, qu_sx: []f32,
+    wt_g: []u32, wt_u: []u32,
+    g_out: []f32, u_out: []f32
+) #export_c #effects(all) {
+    rows2 := ffn_width * 2;
+    if n_toks == 1 {
+        if item < rows2 {
+            is_up := ifx item >= ffn_width then 1 else 0;
+            row := ifx is_up != 0 then item - ffn_width else item;
+            row_u32 := row * 256;
+            for lane: 0..<32 {
+                half := lane >> 4;
+                sub  := lane & 15;
+                a0: f32 = 0.0f32;
+                for p: 0..<8 {
+                    b := p * 2 + half;
+                    boff := b * 16 + sub;
+                    wq := ifx is_up == 0 then wt_g[row_u32 + boff] else wt_u[row_u32 + boff];
+                    xq0 := ifx is_up == 0 then qg_i8x4[boff] else qu_i8x4[boff];
+                    s0  := ifx is_up == 0 then qg_sx[b] else qu_sx[b];
+                    a0 += s0 * f32(dg_cu_halfwarp_sum_s32(cu_dp4a(wq, xq0, 0)));
+                }
+                r0 := a0 + cu_shfl_xor_f32(a0, 16);
+                if lane == 0 {
+                    if is_up == 0 { g_out[row] = r0; } else { u_out[row] = r0; }
+                }
+            }
+        }
+    } else {
+        t_groups := (n_toks + 3) >> 2;
+        if item < rows2 * t_groups {
+        grp := item / rows2;
+        r_all := item - grp * rows2;
+        t0 := grp * 4;
+        is_up := ifx r_all >= ffn_width then 1 else 0;
+        row := ifx is_up != 0 then r_all - ffn_width else r_all;
+        row_u32 := row * 256;
+        for lane: 0..<32 {
+            half := lane >> 4;
+            sub  := lane & 15;
+            a0: f32 = 0.0f32; a1: f32 = 0.0f32; a2: f32 = 0.0f32; a3: f32 = 0.0f32;
+            for p: 0..<8 {
+                b := p * 2 + half;
+                boff := b * 16 + sub;
+                wq := ifx is_up == 0 then wt_g[row_u32 + boff] else wt_u[row_u32 + boff];
+                xq0 := ifx is_up == 0 then qg_i8x4[t0 * 256 + boff] else qu_i8x4[t0 * 256 + boff];
+                s0  := ifx is_up == 0 then qg_sx[t0 * 16 + b] else qu_sx[t0 * 16 + b];
+                a0 += s0 * f32(dg_cu_halfwarp_sum_s32(cu_dp4a(wq, xq0, 0)));
+                if n_toks > 1 {
+                    d1: s32 = 0; s1: f32 = 0.0f32;
+                    d2: s32 = 0; s2: f32 = 0.0f32;
+                    d3: s32 = 0; s3: f32 = 0.0f32;
+                    if t0 + 1 < n_toks {
+                        xq1 := ifx is_up == 0 then qg_i8x4[(t0 + 1) * 256 + boff] else qu_i8x4[(t0 + 1) * 256 + boff];
+                        s1 = ifx is_up == 0 then qg_sx[(t0 + 1) * 16 + b] else qu_sx[(t0 + 1) * 16 + b];
+                        d1 = cu_dp4a(wq, xq1, 0);
+                    }
+                    if t0 + 2 < n_toks {
+                        xq2 := ifx is_up == 0 then qg_i8x4[(t0 + 2) * 256 + boff] else qu_i8x4[(t0 + 2) * 256 + boff];
+                        s2 = ifx is_up == 0 then qg_sx[(t0 + 2) * 16 + b] else qu_sx[(t0 + 2) * 16 + b];
+                        d2 = cu_dp4a(wq, xq2, 0);
+                    }
+                    if t0 + 3 < n_toks {
+                        xq3 := ifx is_up == 0 then qg_i8x4[(t0 + 3) * 256 + boff] else qu_i8x4[(t0 + 3) * 256 + boff];
+                        s3 = ifx is_up == 0 then qg_sx[(t0 + 3) * 16 + b] else qu_sx[(t0 + 3) * 16 + b];
+                        d3 = cu_dp4a(wq, xq3, 0);
+                    }
+                    a1 += s1 * f32(dg_cu_halfwarp_sum_s32(d1));
+                    a2 += s2 * f32(dg_cu_halfwarp_sum_s32(d2));
+                    a3 += s3 * f32(dg_cu_halfwarp_sum_s32(d3));
+                }
+            }
+            r0 := a0 + cu_shfl_xor_f32(a0, 16);
+            r1 := a1 + cu_shfl_xor_f32(a1, 16);
+            r2 := a2 + cu_shfl_xor_f32(a2, 16);
+            r3 := a3 + cu_shfl_xor_f32(a3, 16);
+            if lane == 0 {
+                if is_up == 0 {
+                    g_out[t0 * 2816 + row] = r0;
+                    if t0 + 1 < n_toks { g_out[(t0 + 1) * 2816 + row] = r1; }
+                    if t0 + 2 < n_toks { g_out[(t0 + 2) * 2816 + row] = r2; }
+                    if t0 + 3 < n_toks { g_out[(t0 + 3) * 2816 + row] = r3; }
+                } else {
+                    u_out[t0 * 2816 + row] = r0;
+                    if t0 + 1 < n_toks { u_out[(t0 + 1) * 2816 + row] = r1; }
+                    if t0 + 2 < n_toks { u_out[(t0 + 2) * 2816 + row] = r2; }
+                    if t0 + 3 < n_toks { u_out[(t0 + 3) * 2816 + row] = r3; }
+                }
+            }
+        }
+        }
+    }
+}
+
+// 7g. Parallel Fused Final RMSNorm + LM Head Quant (16 warps): pc_launch_warps with warps = 16.
+dg_cu_rmsnorm_quant_lm :: (
+    item: int, eps: f32,
+    h_last: []f32, rms_w: []f32,
+    q_i8x4: []u32, q_sx: []f32
+) #export_c #effects(all) {
+    if item < 16 {
+        xbase := item * 64;
+        for lane: 0..<32 {
+            ss: f32 = 0.0f32;
+            for s: 0..<32 {
+                hv := h_last[s * 32 + lane];
+                ss += hv * hv;
+            }
+            rms_inv := 1.0f32 / sqrt(dg_cu_warp_sum_f32(ss) * (1.0f32 / 1024.0f32) + eps);
+            v0: f32 = 0.0f32; v1: f32 = 0.0f32; v2: f32 = 0.0f32; v3: f32 = 0.0f32;
+            lmax: f32 = 0.0f32;
+            if lane < 16 {
+                xo := xbase + lane * 4;
+                v0 = h_last[xo]     * rms_inv * rms_w[xo];
+                v1 = h_last[xo + 1] * rms_inv * rms_w[xo + 1];
+                v2 = h_last[xo + 2] * rms_inv * rms_w[xo + 2];
+                v3 = h_last[xo + 3] * rms_inv * rms_w[xo + 3];
+                a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+                m01 := ifx a0 > a1 then a0 else a1;
+                m23 := ifx a2 > a3 then a2 else a3;
+                lmax = ifx m01 > m23 then m01 else m23;
+            }
+            amax := dg_cu_warp_max_f32(lmax);
+            inv := ifx amax > 1.0e-30f32 then (127.0f32 / amax) else 0.0f32;
+            if lane == 0 { q_sx[item] = amax * (1.0f32 / 127.0f32); }
+            if lane < 16 {
+                q_i8x4[item * 16 + lane] = dg_cu_round_s8_u32(v0 * inv) | (dg_cu_round_s8_u32(v1 * inv) << 8) | (dg_cu_round_s8_u32(v2 * inv) << 16) | (dg_cu_round_s8_u32(v3 * inv) << 24);
+            }
+        }
+    }
+}
+
+// 7f. Fused SwiGLU + W_down SmoothQuant (nb=22 per half): pc_launch_warps with warps = n_toks * nb.
+dg_cu_swiglu_quant :: (
+    item: int, total_blks: int, nb: int, col_off: int,
+    g_buf: []f32, u_buf: []f32, sc_d: []f32,
+    qd_i8x4: []u32, qd_sx: []f32
+) #export_c #effects(all) {
+    if item < total_blks {
+        t := item / nb;
+        b := item - t * nb;
+        fbase := t * 2816 + col_off + b * 64;
+        sbase := col_off + b * 64;
+        for lane: 0..<32 {
+            v0: f32 = 0.0f32; v1: f32 = 0.0f32; v2: f32 = 0.0f32; v3: f32 = 0.0f32;
+            lmax: f32 = 0.0f32;
+            if lane < 16 {
+                fo := fbase + lane * 4;
+                so := sbase + lane * 4;
+                g0 := g_buf[fo];     sg0 := ifx g0 >= 0.0f32 then (1.0f32 / (1.0f32 + exp(-g0))) else (exp(g0) / (1.0f32 + exp(g0)));
+                g1 := g_buf[fo + 1]; sg1 := ifx g1 >= 0.0f32 then (1.0f32 / (1.0f32 + exp(-g1))) else (exp(g1) / (1.0f32 + exp(g1)));
+                g2 := g_buf[fo + 2]; sg2 := ifx g2 >= 0.0f32 then (1.0f32 / (1.0f32 + exp(-g2))) else (exp(g2) / (1.0f32 + exp(g2)));
+                g3 := g_buf[fo + 3]; sg3 := ifx g3 >= 0.0f32 then (1.0f32 / (1.0f32 + exp(-g3))) else (exp(g3) / (1.0f32 + exp(g3)));
+                v0 = ((g0 * sg0) * u_buf[fo])     * sc_d[so];
+                v1 = ((g1 * sg1) * u_buf[fo + 1]) * sc_d[so + 1];
+                v2 = ((g2 * sg2) * u_buf[fo + 2]) * sc_d[so + 2];
+                v3 = ((g3 * sg3) * u_buf[fo + 3]) * sc_d[so + 3];
+                a0 := abs(v0); a1 := abs(v1); a2 := abs(v2); a3 := abs(v3);
+                m01 := ifx a0 > a1 then a0 else a1;
+                m23 := ifx a2 > a3 then a2 else a3;
+                lmax = ifx m01 > m23 then m01 else m23;
+            }
+            amax := dg_cu_warp_max_f32(lmax);
+            inv := ifx amax > 1.0e-30f32 then (127.0f32 / amax) else 0.0f32;
+            if lane == 0 { qd_sx[item] = amax * (1.0f32 / 127.0f32); }
+            if lane < 16 {
+                qd_i8x4[item * 16 + lane] = dg_cu_round_s8_u32(v0 * inv) | (dg_cu_round_s8_u32(v1 * inv) << 8) | (dg_cu_round_s8_u32(v2 * inv) << 16) | (dg_cu_round_s8_u32(v3 * inv) << 24);
+            }
+        }
+    }
+}
+
+// 8a. 32-chunk vocab greedy argmax (V=32768 -> 32 chunks of 1024): pc_launch_warps with warps = 32.
+dg_cu_argmax_chunks :: (
+    item: int, logits: []f32, chunk_vals: []f32, chunk_ids: []s32
+) #export_c #effects(all) {
+    if item < 32 {
+        v0 := item * 1024;
+        for lane: 0..<32 {
+            bv: f32 = -1.0e30f32;
+            bi: s32 = cast(s32)(v0 + lane);
+            for s: 0..<32 {
+                idx := v0 + s * 32 + lane;
+                lg := logits[idx];
+                if lg > bv || (lg == bv && cast(s32)idx < bi) {
+                    bv = lg;
+                    bi = cast(s32)idx;
+                }
+            }
+            ov16 := cu_shfl_xor_f32(bv, 16); oi16 := cu_shfl_xor_s32(bi, 16);
+            if ov16 > bv || (ov16 == bv && oi16 < bi) { bv = ov16; bi = oi16; }
+            ov8  := cu_shfl_xor_f32(bv, 8);  oi8  := cu_shfl_xor_s32(bi, 8);
+            if ov8  > bv || (ov8  == bv && oi8  < bi) { bv = ov8;  bi = oi8;  }
+            ov4  := cu_shfl_xor_f32(bv, 4);  oi4  := cu_shfl_xor_s32(bi, 4);
+            if ov4  > bv || (ov4  == bv && oi4  < bi) { bv = ov4;  bi = oi4;  }
+            ov2  := cu_shfl_xor_f32(bv, 2);  oi2  := cu_shfl_xor_s32(bi, 2);
+            if ov2  > bv || (ov2  == bv && oi2  < bi) { bv = ov2;  bi = oi2;  }
+            ov1  := cu_shfl_xor_f32(bv, 1);  oi1  := cu_shfl_xor_s32(bi, 1);
+            if ov1  > bv || (ov1  == bv && oi1  < bi) { bv = ov1;  bi = oi1;  }
+            if lane == 0 {
+                chunk_vals[item] = bv;
+                chunk_ids[item]  = bi;
+            }
+        }
+    }
+}
+
+// 8b. Final 32->1 vocab argmax: pc_launch_warps with warps = 1.
+dg_cu_argmax_final :: (
+    item: int, chunk_vals: []f32, chunk_ids: []s32, out_id: []s32
+) #export_c #effects(all) {
+    if item == 0 {
+        for lane: 0..<32 {
+            bv := chunk_vals[lane];
+            bi := chunk_ids[lane];
+            ov16 := cu_shfl_xor_f32(bv, 16); oi16 := cu_shfl_xor_s32(bi, 16);
+            if ov16 > bv || (ov16 == bv && oi16 < bi) { bv = ov16; bi = oi16; }
+            ov8  := cu_shfl_xor_f32(bv, 8);  oi8  := cu_shfl_xor_s32(bi, 8);
+            if ov8  > bv || (ov8  == bv && oi8  < bi) { bv = ov8;  bi = oi8;  }
+            ov4  := cu_shfl_xor_f32(bv, 4);  oi4  := cu_shfl_xor_s32(bi, 4);
+            if ov4  > bv || (ov4  == bv && oi4  < bi) { bv = ov4;  bi = oi4;  }
+            ov2  := cu_shfl_xor_f32(bv, 2);  oi2  := cu_shfl_xor_s32(bi, 2);
+            if ov2  > bv || (ov2  == bv && oi2  < bi) { bv = ov2;  bi = oi2;  }
+            ov1  := cu_shfl_xor_f32(bv, 1);  oi1  := cu_shfl_xor_s32(bi, 1);
+            if ov1  > bv || (ov1  == bv && oi1  < bi) { bv = ov1;  bi = oi1;  }
+            if lane == 0 {
+                out_id[0] = bi;
+            }
+        }
+    }
+}
+// @DRAGOON_CUDA_END
+
 #test "dragoon-coax bundles DQ8V0001 admission, zealot-bpe-32k special tokens, and SHA-256 cleanly" {
     hdr: [64] u8;
     dq8_make_canonical_header(hdr[..]);
@@ -30,4 +938,31 @@ dq8_sha256_bytes :: (data: [] const u8, out32: [] u8) -> bool #export_c #effects
     sha: [32] u8;
     #assert !dq8_sha256_bytes(msg[..], sha[0..<31]) && dq8_sha256_bytes(msg[..], sha[..]);
     #assert sha[0] == 0xba && sha[1] == 0x78 && sha[2] == 0x16 && sha[3] == 0xbf;
+}
+
+#test "dragoon-coax GPU helpers preserve BF16 round-trip, s8 packing, and SwiGLU" {
+    b := dg_cu_f32_to_bf16(-3.5f32);
+    #assert dg_cu_bf16_to_f32(b) == -3.5f32;
+    b0 := dg_cu_round_s8_u32(-127.4f32);
+    b1 := dg_cu_round_s8_u32(-1.0f32);
+    b2 := dg_cu_round_s8_u32(0.0f32);
+    b3 := dg_cu_round_s8_u32(127.9f32);
+    pk := b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    #assert dg_cu_s8_from_packed(pk, 0) == -127.0f32;
+    #assert dg_cu_s8_from_packed(pk, 1) == -1.0f32;
+    #assert dg_cu_s8_from_packed(pk, 2) == 0.0f32;
+    #assert dg_cu_s8_from_packed(pk, 3) == 127.0f32;
+    #assert cu_dp4a(pk, 0x01010101, 0) == -1;
+    g := [2] f32.[0.0f32, 2.0f32];
+    u := [2] f32.[5.0f32, 3.0f32];
+    dg_cu_swiglu(0, 1, 2, 2, g[..], u[..]);
+    dg_cu_swiglu(1, 1, 2, 2, g[..], u[..]);
+    #assert g[0] == 0.0f32 && g[1] > 5.2f32 && g[1] < 5.35f32;
+    h_last: [1024] f32;
+    rms_w:  [1024] f32;
+    for i: 0..<1024 { h_last[i] = 1.0f32; rms_w[i] = 2.0f32; }
+    q_i8: [256] u32;
+    q_sx: [16]  f32;
+    dg_cu_rmsnorm_quant_lm(0, 1.0e-6f32, h_last[..], rms_w[..], q_i8[..], q_sx[..]);
+    #assert q_sx[0] > 0.015f32 && q_sx[0] < 0.016f32 && q_i8[0] == 0x7f7f7f7f;
 }

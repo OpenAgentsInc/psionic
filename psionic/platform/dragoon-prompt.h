@@ -88,21 +88,60 @@ static int dg_is_diagnostic_line(const char *s, size_t n) {
     return 0;
 }
 
+static int dg_has_nonzero_failed_count(const char *s, size_t n) {
+    for (size_t i = 0; i + 7 <= n; i++) {
+        if (isdigit((unsigned char)s[i]) && s[i] != '0') {
+            size_t j = i;
+            while (j < n && isdigit((unsigned char)s[j])) j++;
+            if (j + 7 <= n && memcmp(s + j, " failed", 7) == 0) {
+                /* Ensure not preceded by another digit (e.g. "10 failed" is handled at '1', "0 failed" skipped) */
+                if (i == 0 || !isdigit((unsigned char)s[i - 1])) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int dg_has_nonzero_exit_code_Marker(const char *s, size_t n, const char *kw) {
+    size_t kl = strlen(kw);
+    if (kl == 0 || kl >= n) return 0;
+    for (size_t i = 0; i + kl < n; i++) {
+        size_t j = 0;
+        while (j < kl && tolower((unsigned char)s[i + j]) == tolower((unsigned char)kw[j])) j++;
+        if (j == kl) {
+            size_t k = i + kl;
+            while (k < n && (s[k] == ' ' || s[k] == '=' || s[k] == ':')) k++;
+            if (k < n && (s[k] == '-' || (isdigit((unsigned char)s[k]) && s[k] != '0'))) return 1;
+        }
+    }
+    return 0;
+}
+
 static int dg_is_critical_error_line(const char *s, size_t n) {
     DgSlice tr = dg_trim_line(s, n);
     if (tr.len < 4) return 0;
     if (tr.ptr[0] == '=' && tr.len > 6 && tr.ptr[1] == '=') return 0;
     if (dg_contains_ci(tr.ptr, tr.len, "exit=0") ||
         dg_contains_ci(tr.ptr, tr.len, "exit code 0") ||
+        dg_contains_ci(tr.ptr, tr.len, "exited with code 0") ||
         dg_contains_ci(tr.ptr, tr.len, "exit status 0") ||
-        dg_contains_ci(tr.ptr, tr.len, "[EXIT_CODE]")) {
+        dg_contains_ci(tr.ptr, tr.len, "[EXIT_CODE] 0")) {
         return 0;
     }
-    if (dg_contains_ci(tr.ptr, tr.len, "FAILED ") ||
+    if (dg_has_nonzero_failed_count(tr.ptr, tr.len) ||
+        dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exited with code") ||
+        dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exit code") ||
+        dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exit status") ||
+        dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exit=")) {
+        return 1;
+    }
+    if ((tr.len >= 5 && memcmp(tr.ptr, "FAIL ", 5) == 0) ||
+        dg_contains_ci(tr.ptr, tr.len, "FAILED ") ||
         dg_contains_ci(tr.ptr, tr.len, "AssertionError") ||
         dg_contains_ci(tr.ptr, tr.len, "AddressSanitizer") ||
         dg_contains_ci(tr.ptr, tr.len, "error:") ||
         dg_contains_ci(tr.ptr, tr.len, "error[") ||
+        dg_contains_ci(tr.ptr, tr.len, "error TS") ||
         dg_contains_ci(tr.ptr, tr.len, "SyntaxError") ||
         dg_contains_ci(tr.ptr, tr.len, "TypeError") ||
         dg_contains_ci(tr.ptr, tr.len, "ValueError") ||
@@ -110,10 +149,7 @@ static int dg_is_critical_error_line(const char *s, size_t n) {
         dg_contains_ci(tr.ptr, tr.len, "ModuleNotFoundError") ||
         dg_contains_ci(tr.ptr, tr.len, "undefined reference") ||
         dg_contains_ci(tr.ptr, tr.len, "Segmentation fault") ||
-        dg_contains_ci(tr.ptr, tr.len, "Traceback (most recent") ||
-        dg_contains_ci(tr.ptr, tr.len, "exit code") ||
-        dg_contains_ci(tr.ptr, tr.len, "exit status") ||
-        dg_contains_ci(tr.ptr, tr.len, "exit=")) {
+        dg_contains_ci(tr.ptr, tr.len, "Traceback (most recent")) {
         return 1;
     }
     return 0;
@@ -162,7 +198,7 @@ static char *dg_condense_log_window(
     }
     if (out_raw_tokens) *out_raw_tokens = raw_toks;
 
-    if (raw_toks <= max_toks && raw_len <= 4096) {
+    if (raw_toks <= max_toks && raw_len <= 8192) {
         char *copy = (char *)malloc(raw_len + 1);
         if (!copy) return NULL;
         memcpy(copy, raw, raw_len);
@@ -197,8 +233,7 @@ static char *dg_condense_log_window(
     if (!buf) { free(keep); free(lines); return NULL; }
     size_t used = 0;
     int omitted = 0;
-    /* Compact high-signal byte budget (~640B = ~160 BPE tokens) keeps prefill < 120ms */
-    size_t byte_budget = 640;
+    size_t byte_budget = (max_toks >= 800) ? 2400 : 960;
 
     /* Pass 1: prioritize critical lines + tail if huge */
     int kept_diag = 0;
@@ -229,9 +264,10 @@ static char *dg_condense_log_window(
     return buf;
 }
 
-/* Verify 100% verbatim retention AND zero hallucinated error lines:
-   1) Drop any neural output line inside VERBATIM_ERRORS:/VERIFIED: that is NOT grounded in raw `toolOutput`.
-   2) Append any critical error line from raw `toolOutput` that the neural output dropped. */
+/* Verify 100% verbatim retention, deterministic STATUS polarity, AND zero hallucinated lines/paths:
+   1) Reconcile STATUS: PASS/FAIL polarity against raw exit/error markers.
+   2) Drop any neural output line or OBSERVED_PATHS entry not grounded verbatim in raw `toolOutput`.
+   3) Append any critical error line (or short diagnostic match) from raw `toolOutput` dropped by the model. */
 static char *dg_verify_verbatim_errors(
     const char *raw,
     size_t raw_len,
@@ -250,38 +286,124 @@ static char *dg_verify_verbatim_errors(
         return r;
     }
 
+    int has_raw_err = 0;
+    for (int i = 0; i < n_lines; i++) {
+        if (dg_is_critical_error_line(lines[i].ptr, lines[i].len)) {
+            has_raw_err = 1;
+            break;
+        }
+    }
+
     size_t cap = comp_len + 4096;
     char *out = (char *)malloc(cap);
     if (!out) { free(lines); return NULL; }
     size_t used = 0;
 
-    /* Pass 1: filter hallucinated error/verified lines not grounded in raw output */
+    /* Pass 1: reconcile STATUS polarity and filter ungrounded lines/paths across all sections */
     DgSlice *clines = NULL;
     int n_clines = dg_split_lines(compacted, comp_len, &clines);
     int in_verbatim_section = 0;
     int hallucinated = 0;
+    int wrote_status = 0;
+    DgSlice prev_kept = {NULL, 0};
+
     for (int i = 0; i < n_clines; i++) {
         DgSlice tr = dg_trim_line(clines[i].ptr, clines[i].len);
         if (tr.len == 0) continue;
-        if (dg_contains_ci(tr.ptr, tr.len, "VERBATIM_ERRORS:") ||
-            dg_contains_ci(tr.ptr, tr.len, "VERIFIED:")) {
-            in_verbatim_section = 1;
-        } else if (tr.len >= 7 && (memcmp(tr.ptr, "STATUS:", 7) == 0 || memcmp(tr.ptr, "OMITTED:", 8) == 0)) {
+
+        /* Deduplicate consecutive identical lines emitted by neural repetition */
+        if (prev_kept.ptr && prev_kept.len == tr.len && memcmp(prev_kept.ptr, tr.ptr, tr.len) == 0) {
+            continue;
+        }
+
+        if (tr.len >= 7 && memcmp(tr.ptr, "STATUS:", 7) == 0) {
             in_verbatim_section = 0;
+            wrote_status = 1;
+            const char *repl_status = NULL;
+            int status_says_fail = dg_contains_ci(tr.ptr, tr.len, "FAIL") ||
+                                   dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exited with code") ||
+                                   dg_has_nonzero_exit_code_Marker(tr.ptr, tr.len, "exit=");
+            int status_says_pass = dg_contains_ci(tr.ptr, tr.len, "PASS") ||
+                                   dg_contains_ci(tr.ptr, tr.len, "exit=0") ||
+                                   dg_contains_ci(tr.ptr, tr.len, "code 0");
+            if (has_raw_err && (!status_says_fail || status_says_pass)) {
+                repl_status = "STATUS: FAIL (exit=1)";
+            } else if (!has_raw_err && (!status_says_pass || status_says_fail)) {
+                repl_status = "STATUS: PASS (exit=0)";
+            }
+            if (repl_status) {
+                size_t rl = strlen(repl_status);
+                if (used + rl + 2 >= cap) { cap = (used + rl + 2048) * 2; out = (char *)realloc(out, cap); }
+                memcpy(out + used, repl_status, rl);
+                used += rl;
+                out[used++] = '\n';
+                prev_kept = tr;
+                continue;
+            }
+        } else if (tr.len >= 8 && memcmp(tr.ptr, "OMITTED:", 8) == 0) {
+            in_verbatim_section = 0;
+        } else if (tr.len >= 15 && memcmp(tr.ptr, "OBSERVED_PATHS:", 15) == 0) {
+            in_verbatim_section = 1;
+            DgSlice rest = dg_trim_line(tr.ptr + 15, tr.len - 15);
+            if (rest.len > 0) {
+                /* Validate comma/space-separated inline paths against raw */
+                char pbuf[1024];
+                size_t pu = 0;
+                size_t pos = 0;
+                while (pos < rest.len) {
+                    while (pos < rest.len && (rest.ptr[pos] == ',' || rest.ptr[pos] == ' ')) pos++;
+                    size_t st = pos;
+                    while (pos < rest.len && rest.ptr[pos] != ',' && rest.ptr[pos] != ' ') pos++;
+                    size_t pl = pos - st;
+                    if (pl == 0) continue;
+                    if (dg_contains_exact(raw, raw_len, rest.ptr + st, pl)) {
+                        if (pu > 0 && pu + 2 < sizeof(pbuf)) { pbuf[pu++] = ','; pbuf[pu++] = ' '; }
+                        if (pu + pl < sizeof(pbuf)) { memcpy(pbuf + pu, rest.ptr + st, pl); pu += pl; }
+                    } else {
+                        hallucinated++;
+                    }
+                }
+                if (pu > 0) {
+                    const char *pfx = "OBSERVED_PATHS: ";
+                    size_t pfx_l = strlen(pfx);
+                    if (used + pfx_l + pu + 2 >= cap) { cap = (used + pfx_l + pu + 2048) * 2; out = (char *)realloc(out, cap); }
+                    memcpy(out + used, pfx, pfx_l); used += pfx_l;
+                    memcpy(out + used, pbuf, pu); used += pu;
+                    out[used++] = '\n';
+                }
+                continue;
+            }
+        } else if (dg_contains_ci(tr.ptr, tr.len, "VERBATIM_ERRORS:") ||
+                   dg_contains_ci(tr.ptr, tr.len, "VERIFIED:") ||
+                   dg_contains_ci(tr.ptr, tr.len, "VERBATIM_TAIL:")) {
+            in_verbatim_section = 1;
         } else if (in_verbatim_section) {
-            /* Grounding check: at least first 40 chars (or whole line if shorter) must exist verbatim in raw */
-            size_t probe_len = tr.len < 40 ? tr.len : 40;
-            if (!dg_contains_exact(raw, raw_len, tr.ptr, probe_len)) {
+            DgSlice content = tr;
+            if (content.len >= 2 && (content.ptr[0] == '-' || content.ptr[0] == '*') && content.ptr[1] == ' ') {
+                content = dg_trim_line(content.ptr + 2, content.len - 2);
+            }
+            if (content.len == 0 || !dg_contains_exact(raw, raw_len, content.ptr, content.len)) {
                 hallucinated++;
                 continue;
             }
         }
+
         if (used + clines[i].len + 2 >= cap) { cap = (used + clines[i].len + 2048) * 2; out = (char *)realloc(out, cap); }
         memcpy(out + used, clines[i].ptr, clines[i].len);
         used += clines[i].len;
         out[used++] = '\n';
+        prev_kept = tr;
     }
     free(clines);
+
+    if (!wrote_status) {
+        const char *st_hdr = has_raw_err ? "STATUS: FAIL (exit=1)\n" : "STATUS: PASS (exit=0)\n";
+        size_t sl = strlen(st_hdr);
+        if (used + sl + 2 >= cap) { cap = (used + sl + 2048) * 2; out = (char *)realloc(out, cap); }
+        memmove(out + sl, out, used);
+        memcpy(out, st_hdr, sl);
+        used += sl;
+    }
 
     /* Pass 2: deterministically preserve every critical error line from raw output */
     int appended = 0;
@@ -290,7 +412,7 @@ static char *dg_verify_verbatim_errors(
         if (!dg_is_critical_error_line(lines[i].ptr, lines[i].len)) continue;
         DgSlice tr = dg_trim_line(lines[i].ptr, lines[i].len);
         if (tr.len == 0) continue;
-        size_t check_len = tr.len < 96 ? tr.len : 96;
+        size_t check_len = tr.len < 120 ? tr.len : 120;
         if (dg_contains_exact(out, used, tr.ptr, check_len)) continue;
 
         if (!has_hdr) {
@@ -310,6 +432,36 @@ static char *dg_verify_verbatim_errors(
         out[used++] = '\n';
         appended++;
     }
+
+    /* Pass 3: on compact clean search/test outputs (<= 24 lines, <= 2048B), retain diagnostic/tail lines verbatim */
+    if (!has_raw_err && n_lines <= 24 && raw_len <= 2048) {
+        int has_tail_hdr = dg_contains_ci(out, used, "VERBATIM_TAIL:");
+        for (int i = 0; i < n_lines && appended < 24; i++) {
+            int is_last = (i >= n_lines - 2);
+            if (!is_last && !dg_is_diagnostic_line(lines[i].ptr, lines[i].len)) continue;
+            DgSlice tr = dg_trim_line(lines[i].ptr, lines[i].len);
+            if (tr.len == 0) continue;
+            size_t check_len = tr.len < 120 ? tr.len : 120;
+            if (dg_contains_exact(out, used, tr.ptr, check_len)) continue;
+            if (!has_tail_hdr) {
+                const char *thdr = "VERBATIM_TAIL:\n";
+                size_t thl = strlen(thdr);
+                if (used + thl + 2 >= cap) { cap = (used + thl + 2048) * 2; out = (char *)realloc(out, cap); }
+                if (used > 0 && out[used - 1] != '\n') out[used++] = '\n';
+                memcpy(out + used, thdr, thl);
+                used += thl;
+                has_tail_hdr = 1;
+            }
+            size_t add_len = tr.len < 240 ? tr.len : 240;
+            if (used + add_len + 4 >= cap) { cap = (used + add_len + 2048) * 2; out = (char *)realloc(out, cap); }
+            if (used > 0 && out[used - 1] != '\n') out[used++] = '\n';
+            memcpy(out + used, tr.ptr, add_len);
+            used += add_len;
+            out[used++] = '\n';
+            appended++;
+        }
+    }
+
     out[used] = '\0';
     free(lines);
     if (out_appended) *out_appended = appended;
@@ -410,6 +562,49 @@ static char *dg_join_lines(const DgSlice *lines, int st, int en, size_t *out_len
     return buf;
 }
 
+/* Normalize unified-diff headers (`---`, `+++`, `@@ ... @@`) into the trained contextual sketch format. */
+static char *dg_normalize_sketch(const char *sketch, size_t sketch_len, size_t *out_len) {
+    DgSlice *slines = NULL;
+    int n_sk = dg_split_lines(sketch, sketch_len, &slines);
+    if (n_sk <= 0 || !slines) {
+        char *c = (char *)malloc(sketch_len + 1);
+        if (c) { memcpy(c, sketch, sketch_len); c[sketch_len] = '\0'; }
+        if (out_len) *out_len = sketch_len;
+        return c;
+    }
+    size_t cap = sketch_len + 256;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { free(slines); return NULL; }
+    size_t u = 0;
+    int saw_hunk_body = 0;
+    for (int i = 0; i < n_sk; i++) {
+        const char *p = slines[i].ptr;
+        size_t l = slines[i].len;
+        if ((l >= 4 && memcmp(p, "--- ", 4) == 0) || (l >= 4 && memcmp(p, "+++ ", 4) == 0)) {
+            continue;
+        }
+        if (l >= 2 && memcmp(p, "@@", 2) == 0) {
+            if (saw_hunk_body) {
+                const char *sep = "// ... existing code ...\n";
+                size_t sl = strlen(sep);
+                if (u + sl + 2 >= cap) { cap = (u + sl + 256) * 2; buf = (char *)realloc(buf, cap); }
+                memcpy(buf + u, sep, sl);
+                u += sl;
+            }
+            continue;
+        }
+        saw_hunk_body = 1;
+        if (u + l + 2 >= cap) { cap = (u + l + 256) * 2; buf = (char *)realloc(buf, cap); }
+        memcpy(buf + u, p, l);
+        u += l;
+        buf[u++] = '\n';
+    }
+    buf[u] = '\0';
+    free(slines);
+    if (out_len) *out_len = u;
+    return buf;
+}
+
 static int dg_run_apply_single(
     DgEngine *eng,
     const DgModel *model,
@@ -426,6 +621,11 @@ static int dg_run_apply_single(
     size_t *out_merged_len,
     DgGenStats *stats
 ) {
+    size_t norm_sk_len = 0;
+    char *norm_sk = dg_normalize_sketch(sketch, sketch_len, &norm_sk_len);
+    const char *sk_ptr = norm_sk ? norm_sk : sketch;
+    size_t sk_l = norm_sk ? norm_sk_len : sketch_len;
+
     int32_t prompt[DG_MAX_SEQ];
     int n = 0;
     prompt[n++] = DG_TOK_GOAL;
@@ -433,12 +633,13 @@ static int dg_run_apply_single(
     int hl = snprintf(hdr, sizeof(hdr), "APPLY | %.64s | %.120s\n",
                       (file_label && file_label[0]) ? file_label : "file",
                       (goal && goal[0]) ? goal : "apply edit sketch");
-    n += dg_bpe_encode(bpe, hdr, (size_t)hl, prompt + n, 48);
+    n += dg_bpe_encode(bpe, hdr, (size_t)hl, prompt + n, 64);
     prompt[n++] = DG_TOK_FILE;
-    n += dg_bpe_encode(bpe, before, before_len, prompt + n, 340);
+    n += dg_bpe_encode(bpe, before, before_len, prompt + n, 960);
     prompt[n++] = DG_TOK_DIFF;
-    n += dg_bpe_encode(bpe, sketch, sketch_len, prompt + n, 220);
+    n += dg_bpe_encode(bpe, sk_ptr, sk_l, prompt + n, 480);
     prompt[n++] = DG_TOK_SEP;
+    free(norm_sk);
 
     int cap_new = DG_MAX_SEQ - n;
     if (max_tokens > 0 && max_tokens < cap_new) cap_new = max_tokens;
@@ -455,7 +656,210 @@ static int dg_run_apply_single(
     return 0;
 }
 
-/* Full Apply handler: direct when originalFile <= 330 BPE tokens; localized window splice otherwise! */
+static int dg_sketch_has_multi_hunk_markers(const char *sketch, size_t sketch_len) {
+    DgSlice *slines = NULL;
+    int n_sk = dg_split_lines(sketch, sketch_len, &slines);
+    if (n_sk <= 0 || !slines) return 0;
+    int hunks = 0;
+    int in_body = 0;
+    int hunk_hdrs = 0;
+    for (int i = 0; i < n_sk; i++) {
+        DgSlice tr = dg_trim_line(slines[i].ptr, slines[i].len);
+        if (tr.len == 0) continue;
+        if ((tr.len >= 4 && memcmp(tr.ptr, "--- ", 4) == 0) ||
+            (tr.len >= 4 && memcmp(tr.ptr, "+++ ", 4) == 0)) continue;
+        if (tr.len >= 2 && memcmp(tr.ptr, "@@", 2) == 0) {
+            hunk_hdrs++;
+            in_body = 0;
+            continue;
+        }
+        if (dg_is_ellipsis_line(slines[i].ptr, slines[i].len)) {
+            in_body = 0;
+            continue;
+        }
+        if (!in_body) {
+            hunks++;
+            in_body = 1;
+        }
+    }
+    free(slines);
+    return (hunks >= 2 || hunk_hdrs >= 2) ? 1 : 0;
+}
+
+/* Deterministic post-neural hunk retention & ellipsis scrubber for Dragoon-Apply:
+   1) Strips any leaked `// ... existing code ...` marker lines from neural output.
+   2) Verifies that every explicit `+`/`-` hunk in `sketch` took effect in `merged`; if greedy
+      decoding dropped a hunk (e.g. distant second hunk or pure insertion), splices it at its
+      exact context anchor in `merged`. */
+static char *dg_verify_apply_hunks(
+    const char *merged,
+    size_t merged_len,
+    const char *sketch,
+    size_t sketch_len,
+    size_t *out_len
+) {
+    size_t norm_len = 0;
+    char *norm_sk = dg_normalize_sketch(sketch, sketch_len, &norm_len);
+    const char *sk_ptr = norm_sk ? norm_sk : sketch;
+    size_t sk_l = norm_sk ? norm_len : sketch_len;
+
+    /* Step 1: scrub any leaked ellipsis marker lines from neural output */
+    DgSlice *mlines_init = NULL;
+    int nm_init = dg_split_lines(merged, merged_len, &mlines_init);
+    char *cur = (char *)malloc(merged_len + sk_l + 256);
+    if (!cur) { free(mlines_init); free(norm_sk); return NULL; }
+    size_t cur_len = 0;
+    for (int i = 0; i < nm_init; i++) {
+        if (dg_is_ellipsis_line(mlines_init[i].ptr, mlines_init[i].len)) continue;
+        memcpy(cur + cur_len, mlines_init[i].ptr, mlines_init[i].len);
+        cur_len += mlines_init[i].len;
+        cur[cur_len++] = '\n';
+    }
+    cur[cur_len] = '\0';
+    free(mlines_init);
+
+    DgSlice *sk_lines = NULL;
+    int n_sk = dg_split_lines(sk_ptr, sk_l, &sk_lines);
+    if (n_sk <= 0 || !sk_lines) {
+        free(norm_sk);
+        if (out_len) *out_len = cur_len;
+        return cur;
+    }
+
+    int seg_start = 0;
+    for (int idx = 0; idx <= n_sk; idx++) {
+        int is_break = (idx == n_sk) || dg_is_ellipsis_line(sk_lines[idx].ptr, sk_lines[idx].len);
+        if (!is_break) continue;
+        if (idx > seg_start) {
+            /* Extract pre-anchor, minus lines, plus lines, post-anchor inside [seg_start, idx) */
+            DgSlice pre_anc = {NULL, 0}, post_anc = {NULL, 0};
+            DgSlice minus_arr[64], plus_arr[64];
+            int n_minus = 0, n_plus = 0, seen_change = 0;
+
+            for (int k = seg_start; k < idx; k++) {
+                const char *lp = sk_lines[k].ptr;
+                size_t ll = sk_lines[k].len;
+                if (ll == 0) continue;
+                if (lp[0] == '+' && !(ll >= 3 && memcmp(lp, "+++", 3) == 0)) {
+                    seen_change = 1;
+                    if (n_plus < 64) plus_arr[n_plus++] = (DgSlice){lp + 1, ll - 1};
+                } else if (lp[0] == '-' && !(ll >= 3 && memcmp(lp, "---", 3) == 0)) {
+                    seen_change = 1;
+                    if (n_minus < 64) minus_arr[n_minus++] = (DgSlice){lp + 1, ll - 1};
+                } else {
+                    const char *cp = (lp[0] == ' ') ? (lp + 1) : lp;
+                    size_t cl = (lp[0] == ' ') ? (ll - 1) : ll;
+                    DgSlice ctr = dg_trim_line(cp, cl);
+                    if (ctr.len > 0) {
+                        if (!seen_change) pre_anc = ctr;
+                        else if (post_anc.ptr == NULL) post_anc = ctr;
+                    }
+                }
+            }
+
+            if (n_plus > 0 || n_minus > 0) {
+                int all_plus_present = 1;
+                for (int p = 0; p < n_plus; p++) {
+                    DgSlice ptr = dg_trim_line(plus_arr[p].ptr, plus_arr[p].len);
+                    if (ptr.len > 0 && !dg_contains_exact(cur, cur_len, ptr.ptr, ptr.len)) {
+                        all_plus_present = 0;
+                        break;
+                    }
+                }
+                int minus_still_present = 0;
+                for (int m = 0; m < n_minus; m++) {
+                    DgSlice mtr = dg_trim_line(minus_arr[m].ptr, minus_arr[m].len);
+                    if (mtr.len > 0 && dg_contains_exact(cur, cur_len, mtr.ptr, mtr.len)) {
+                        /* Only treat as unremoved if not also part of plus_arr */
+                        int in_plus = 0;
+                        for (int p = 0; p < n_plus; p++) {
+                            DgSlice ptr = dg_trim_line(plus_arr[p].ptr, plus_arr[p].len);
+                            if (ptr.len == mtr.len && memcmp(ptr.ptr, mtr.ptr, mtr.len) == 0) in_plus = 1;
+                        }
+                        if (!in_plus) minus_still_present = 1;
+                    }
+                }
+
+                if (!all_plus_present || minus_still_present) {
+                    DgSlice *clines = NULL;
+                    int nc = dg_split_lines(cur, cur_len, &clines);
+                    int ins_at = -1, del_count = 0;
+
+                    if (n_minus > 0) {
+                        DgSlice m0 = dg_trim_line(minus_arr[0].ptr, minus_arr[0].len);
+                        for (int ci = 0; ci + n_minus <= nc; ci++) {
+                            DgSlice ct = dg_trim_line(clines[ci].ptr, clines[ci].len);
+                            if (ct.len == m0.len && memcmp(ct.ptr, m0.ptr, m0.len) == 0) {
+                                int ok = 1;
+                                for (int mi = 1; mi < n_minus; mi++) {
+                                    DgSlice mt = dg_trim_line(minus_arr[mi].ptr, minus_arr[mi].len);
+                                    DgSlice c2 = dg_trim_line(clines[ci + mi].ptr, clines[ci + mi].len);
+                                    if (mt.len != c2.len || memcmp(mt.ptr, c2.ptr, mt.len) != 0) { ok = 0; break; }
+                                }
+                                if (ok) { ins_at = ci; del_count = n_minus; break; }
+                            }
+                        }
+                    } else if (pre_anc.ptr != NULL) {
+                        for (int ci = 0; ci < nc; ci++) {
+                            DgSlice ct = dg_trim_line(clines[ci].ptr, clines[ci].len);
+                            if (ct.len == pre_anc.len && memcmp(ct.ptr, pre_anc.ptr, pre_anc.len) == 0) {
+                                ins_at = ci + 1;
+                                del_count = 0;
+                                break;
+                            }
+                        }
+                    } else if (post_anc.ptr != NULL) {
+                        for (int ci = 0; ci < nc; ci++) {
+                            DgSlice ct = dg_trim_line(clines[ci].ptr, clines[ci].len);
+                            if (ct.len == post_anc.len && memcmp(ct.ptr, post_anc.ptr, post_anc.len) == 0) {
+                                ins_at = ci;
+                                del_count = 0;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (ins_at >= 0 && ins_at <= nc) {
+                        size_t add_bytes = 0;
+                        for (int p = 0; p < n_plus; p++) add_bytes += plus_arr[p].len + 1;
+                        char *next_buf = (char *)malloc(cur_len + add_bytes + 64);
+                        if (next_buf) {
+                            size_t u = 0;
+                            for (int ci = 0; ci < ins_at; ci++) {
+                                memcpy(next_buf + u, clines[ci].ptr, clines[ci].len);
+                                u += clines[ci].len;
+                                next_buf[u++] = '\n';
+                            }
+                            for (int p = 0; p < n_plus; p++) {
+                                memcpy(next_buf + u, plus_arr[p].ptr, plus_arr[p].len);
+                                u += plus_arr[p].len;
+                                next_buf[u++] = '\n';
+                            }
+                            for (int ci = ins_at + del_count; ci < nc; ci++) {
+                                memcpy(next_buf + u, clines[ci].ptr, clines[ci].len);
+                                u += clines[ci].len;
+                                next_buf[u++] = '\n';
+                            }
+                            next_buf[u] = '\0';
+                            free(cur);
+                            cur = next_buf;
+                            cur_len = u;
+                        }
+                    }
+                    free(clines);
+                }
+            }
+        }
+        seg_start = idx + 1;
+    }
+
+    free(sk_lines);
+    free(norm_sk);
+    if (out_len) *out_len = cur_len;
+    return cur;
+}
+
+/* Full Apply handler: direct when single-hunk & originalFile <= 900 BPE tokens; localized window / multi-hunk splice otherwise! */
 static int dg_apply_edit(
     DgEngine *eng,
     const DgModel *model,
@@ -476,64 +880,86 @@ static int dg_apply_edit(
 ) {
     *out_windowed = 0;
     *out_hunks = 1;
-    int32_t probe[400];
-    int orig_toks = (orig_len < 8192) ? dg_bpe_encode(bpe, orig, orig_len, probe, 400) : 400;
-    if (orig_toks <= 335) {
-        return dg_run_apply_single(eng, model, bpe, file_label, goal, orig, orig_len,
-                                   sketch, sketch_len, max_tokens, ffn_width,
-                                   out_merged, out_merged_len, stats);
+    int multi_hunk = dg_sketch_has_multi_hunk_markers(sketch, sketch_len);
+    int32_t probe[1024];
+    int orig_toks = (orig_len < 16384) ? dg_bpe_encode(bpe, orig, orig_len, probe, 1024) : 1024;
+    if (orig_toks <= 900) {
+        char *raw_merged = NULL;
+        size_t raw_mlen = 0;
+        int rc = dg_run_apply_single(eng, model, bpe, file_label, goal, orig, orig_len,
+                                     sketch, sketch_len, max_tokens, ffn_width,
+                                     &raw_merged, &raw_mlen, stats);
+        if (rc != 0 || !raw_merged) return rc;
+        size_t ver_len = 0;
+        char *ver = dg_verify_apply_hunks(raw_merged, raw_mlen, sketch, sketch_len, &ver_len);
+        free(raw_merged);
+        if (!ver) return -1;
+        *out_merged = ver;
+        *out_merged_len = ver_len;
+        if (multi_hunk) *out_hunks = 2;
+        return 0;
     }
 
-    /* Large file: split sketch on ellipsis markers if multi-hunk, locate each window & splice */
+    /* Large file or multi-hunk sketch: normalize @@ headers to ellipsis, locate each window & splice */
+    size_t norm_sk_len = 0;
+    char *norm_sk = dg_normalize_sketch(sketch, sketch_len, &norm_sk_len);
+    const char *sk_use = norm_sk ? norm_sk : sketch;
+    size_t sk_use_len = norm_sk ? norm_sk_len : sketch_len;
+
     *out_windowed = 1;
     DgSlice *olines = NULL;
     int n_orig = dg_split_lines(orig, orig_len, &olines);
-    if (n_orig <= 0 || !olines) return -1;
+    if (n_orig <= 0 || !olines) { free(norm_sk); return -1; }
 
-    /* Try single span first */
-    DgLineSpan sp = dg_locate_sketch_span(olines, n_orig, sketch, sketch_len, 0);
-    if (sp.matched == 0) {
-        free(olines);
-        return -2; /* anchor_not_found */
-    }
-    size_t win_len = 0;
-    char *win = dg_join_lines(olines, sp.start_line, sp.end_line, &win_len);
-    if (!win) { free(olines); return -1; }
-    int win_toks = dg_bpe_encode(bpe, win, win_len, probe, 400);
+    if (!multi_hunk) {
+        /* Try single span first */
+        DgLineSpan sp = dg_locate_sketch_span(olines, n_orig, sk_use, sk_use_len, 0);
+        if (sp.matched == 0) {
+            free(olines);
+            free(norm_sk);
+            return -2; /* anchor_not_found */
+        }
+        size_t win_len = 0;
+        char *win = dg_join_lines(olines, sp.start_line, sp.end_line, &win_len);
+        if (!win) { free(olines); free(norm_sk); return -1; }
+        int win_toks = dg_bpe_encode(bpe, win, win_len, probe, 1024);
 
-    if (win_toks <= 335) {
-        char *mwin = NULL;
-        size_t mlen = 0;
-        int rc = dg_run_apply_single(eng, model, bpe, file_label, goal, win, win_len,
-                                     sketch, sketch_len, max_tokens, ffn_width,
-                                     &mwin, &mlen, stats);
+        if (win_toks <= 900) {
+            char *mwin = NULL;
+            size_t mlen = 0;
+            int rc = dg_run_apply_single(eng, model, bpe, file_label, goal, win, win_len,
+                                         sk_use, sk_use_len, max_tokens, ffn_width,
+                                         &mwin, &mlen, stats);
+            free(win);
+            if (rc != 0 || !mwin) { free(olines); free(norm_sk); return -1; }
+
+            size_t pre_len = 0, post_len = 0;
+            char *pre  = dg_join_lines(olines, 0, sp.start_line, &pre_len);
+            char *post = dg_join_lines(olines, sp.end_line, n_orig, &post_len);
+            free(olines);
+            free(norm_sk);
+
+            int need_nl = (mlen > 0 && mwin[mlen - 1] != '\n' && post_len > 0) ? 1 : 0;
+            char *full = (char *)malloc(pre_len + mlen + (size_t)need_nl + post_len + 1);
+            if (!full) { free(pre); free(post); free(mwin); return -1; }
+            size_t u = 0;
+            if (pre_len)  { memcpy(full + u, pre, pre_len); u += pre_len; }
+            if (mlen)     { memcpy(full + u, mwin, mlen); u += mlen; }
+            if (need_nl)  { full[u++] = '\n'; }
+            if (post_len) { memcpy(full + u, post, post_len); u += post_len; }
+            full[u] = '\0';
+            free(pre); free(post); free(mwin);
+            *out_merged = full;
+            *out_merged_len = u;
+            return 0;
+        }
         free(win);
-        if (rc != 0 || !mwin) { free(olines); return -1; }
-
-        size_t pre_len = 0, post_len = 0;
-        char *pre  = dg_join_lines(olines, 0, sp.start_line, &pre_len);
-        char *post = dg_join_lines(olines, sp.end_line, n_orig, &post_len);
-        free(olines);
-
-        int need_nl = (mlen > 0 && mwin[mlen - 1] != '\n' && post_len > 0) ? 1 : 0;
-        char *full = (char *)malloc(pre_len + mlen + (size_t)need_nl + post_len + 1);
-        if (!full) { free(pre); free(post); free(mwin); return -1; }
-        size_t u = 0;
-        if (pre_len)  { memcpy(full + u, pre, pre_len); u += pre_len; }
-        if (mlen)     { memcpy(full + u, mwin, mlen); u += mlen; }
-        if (need_nl)  { full[u++] = '\n'; }
-        if (post_len) { memcpy(full + u, post, post_len); u += post_len; }
-        full[u] = '\0';
-        free(pre); free(post); free(mwin);
-        *out_merged = full;
-        *out_merged_len = u;
-        return 0;
     }
-    free(win);
 
-    /* Multi-hunk distant edits: split sketch at ellipsis lines and apply each sub-hunk sequentially */
+    /* Multi-hunk edits: split sketch at ellipsis lines and apply each sub-hunk sequentially */
     DgSlice *sk_lines = NULL;
-    int n_sk = dg_split_lines(sketch, sketch_len, &sk_lines);
+    int n_sk = dg_split_lines(sk_use, sk_use_len, &sk_lines);
+    free(norm_sk);
     char *cur_file = (char *)malloc(orig_len + 1);
     if (!cur_file) { free(olines); free(sk_lines); return -1; }
     memcpy(cur_file, orig, orig_len);

@@ -30,6 +30,14 @@
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#endif
+#if defined(DG_ENABLE_CUDA)
+#include "cuda-host.h"
+#include "dragoon-cuda-gen.h"
 #endif
 
 #define DG_VOCAB      32768
@@ -233,10 +241,16 @@ typedef struct {
     const int8_t  *wt_d_lo, *wt_d_hi;              /* [1024,1408] + [1024,1408] — zero-copy half-FFN! */
     const int16_t *bs_q, *bs_k, *bs_v, *bs_o;      /* block-64 sums for AVX-VNNI/AVX2 */
     const int16_t *bs_g, *bs_u, *bs_d_lo, *bs_d_hi;
+#if defined(DG_ENABLE_CUDA)
+    PcBuffer       cu_rms_a, cu_rms_f, cu_rms_q, cu_rms_k;
+    PcBuffer       cu_sc_q, cu_sc_k, cu_sc_v, cu_sc_o, cu_sc_g, cu_sc_u, cu_sc_d;
+    PcBuffer       cu_wt_q, cu_wt_k, cu_wt_v, cu_wt_o, cu_wt_g, cu_wt_u, cu_wt_d_lo, cu_wt_d_hi;
+#endif
 } DgLayer;
 
 typedef struct {
     int            loaded;
+    int            gpu_loaded;
     char           path[512];
     char           sha256_hex[65];
     uint8_t        sha256[32];
@@ -255,6 +269,14 @@ typedef struct {
     const int8_t  *emb_codes;  /* [32768, 1024] (already [V, D] contiguous!) */
     const int16_t *emb_bsum;   /* [32768, 16] in cache */
     const float   *final_norm; /* [1024] */
+#if defined(DG_ENABLE_CUDA)
+    PcBuffer       cu_emb_scales;
+    PcBuffer       cu_emb_codes;
+    PcBuffer       cu_final_norm;
+    PcGraph        cu_graph_1408;
+    PcGraph        cu_graph_2816;
+    size_t         cu_vram_bytes;
+#endif
     DgLayer        layers[DG_N_LAYERS];
 } DgModel;
 
@@ -360,6 +382,7 @@ static int dg_ensure_cache(DgModel *m) {
                     m->cache_base  = hdr;
                     m->cache_bytes = want;
                     dg_bind_cache_ptrs(m);
+                    madvise((void *)m->cache_base, m->cache_bytes, MADV_WILLNEED);
                     madvise((void *)m->dq8_base, m->dq8_bytes, MADV_DONTNEED);
                     return 0;
                 }
@@ -444,6 +467,7 @@ static int dg_ensure_cache(DgModel *m) {
     m->cache_base  = (const uint8_t *)rp;
     m->cache_bytes = want;
     dg_bind_cache_ptrs(m);
+    madvise((void *)m->cache_base, m->cache_bytes, MADV_WILLNEED);
     return 0;
 }
 
@@ -741,7 +765,45 @@ static int dg_model_load(DgModel *m, const char *dq8_path) {
     return 0;
 }
 
+#if defined(DG_ENABLE_CUDA)
+static void dg_model_free_cuda(DgModel *m) {
+    if (!m) return;
+    if (m->cu_graph_1408) { pc_graph_free(m->cu_graph_1408); m->cu_graph_1408 = NULL; }
+    if (m->cu_graph_2816) { pc_graph_free(m->cu_graph_2816); m->cu_graph_2816 = NULL; }
+    if (m->cu_emb_scales) { pc_free(m->cu_emb_scales); m->cu_emb_scales = 0; }
+    if (m->cu_emb_codes)  { pc_free(m->cu_emb_codes);  m->cu_emb_codes  = 0; }
+    if (m->cu_final_norm) { pc_free(m->cu_final_norm); m->cu_final_norm = 0; }
+    for (int l = 0; l < DG_N_LAYERS; l++) {
+        DgLayer *ly = &m->layers[l];
+        if (ly->cu_rms_a)   { pc_free(ly->cu_rms_a);   ly->cu_rms_a   = 0; }
+        if (ly->cu_rms_f)   { pc_free(ly->cu_rms_f);   ly->cu_rms_f   = 0; }
+        if (ly->cu_rms_q)   { pc_free(ly->cu_rms_q);   ly->cu_rms_q   = 0; }
+        if (ly->cu_rms_k)   { pc_free(ly->cu_rms_k);   ly->cu_rms_k   = 0; }
+        if (ly->cu_sc_q)    { pc_free(ly->cu_sc_q);    ly->cu_sc_q    = 0; }
+        if (ly->cu_sc_k)    { pc_free(ly->cu_sc_k);    ly->cu_sc_k    = 0; }
+        if (ly->cu_sc_v)    { pc_free(ly->cu_sc_v);    ly->cu_sc_v    = 0; }
+        if (ly->cu_sc_o)    { pc_free(ly->cu_sc_o);    ly->cu_sc_o    = 0; }
+        if (ly->cu_sc_g)    { pc_free(ly->cu_sc_g);    ly->cu_sc_g    = 0; }
+        if (ly->cu_sc_u)    { pc_free(ly->cu_sc_u);    ly->cu_sc_u    = 0; }
+        if (ly->cu_sc_d)    { pc_free(ly->cu_sc_d);    ly->cu_sc_d    = 0; }
+        if (ly->cu_wt_q)    { pc_free(ly->cu_wt_q);    ly->cu_wt_q    = 0; }
+        if (ly->cu_wt_k)    { pc_free(ly->cu_wt_k);    ly->cu_wt_k    = 0; }
+        if (ly->cu_wt_v)    { pc_free(ly->cu_wt_v);    ly->cu_wt_v    = 0; }
+        if (ly->cu_wt_o)    { pc_free(ly->cu_wt_o);    ly->cu_wt_o    = 0; }
+        if (ly->cu_wt_g)    { pc_free(ly->cu_wt_g);    ly->cu_wt_g    = 0; }
+        if (ly->cu_wt_u)    { pc_free(ly->cu_wt_u);    ly->cu_wt_u    = 0; }
+        if (ly->cu_wt_d_lo) { pc_free(ly->cu_wt_d_lo); ly->cu_wt_d_lo = 0; }
+        if (ly->cu_wt_d_hi) { pc_free(ly->cu_wt_d_hi); ly->cu_wt_d_hi = 0; }
+    }
+    m->gpu_loaded = 0;
+    m->cu_vram_bytes = 0;
+}
+#endif
+
 static void dg_model_free(DgModel *m) {
+#if defined(DG_ENABLE_CUDA)
+    dg_model_free_cuda(m);
+#endif
     if (m->small_arena) free(m->small_arena);
     if (m->cache_base) munmap((void *)m->cache_base, m->cache_bytes);
     if (m->cache_fd >= 0) close(m->cache_fd);
@@ -779,6 +841,49 @@ typedef struct {
 /* Quantize x * w_scale (or x if w_scale == NULL) in 64-element blocks. */
 static void dg_quantize_vec(const float *x, const float *w_scale, int K, DgQuantVec *q) {
     int nb = K / DG_BLK;
+#if defined(__AVX2__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m128i min_s8   = _mm_set1_epi8((char)-127);
+    const __m128i xor_u8   = _mm_set1_epi8((char)0x80);
+    for (int b = 0; b < nb; b++) {
+        int base = b * DG_BLK;
+        __m256 v[8];
+        __m256 vmax = _mm256_setzero_ps();
+        if (w_scale) {
+            for (int g = 0; g < 8; g++) {
+                v[g] = _mm256_mul_ps(_mm256_loadu_ps(x + base + g * 8),
+                                     _mm256_loadu_ps(w_scale + base + g * 8));
+                vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, v[g]));
+            }
+        } else {
+            for (int g = 0; g < 8; g++) {
+                v[g] = _mm256_loadu_ps(x + base + g * 8);
+                vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, v[g]));
+            }
+        }
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float amax = _mm_cvtss_f32(m128);
+        float sx = amax * (1.0f / 127.0f);
+        float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+        q->sx[b] = sx;
+        __m256 vinv = _mm256_set1_ps(inv);
+        int8_t  *oi = q->i8 + base;
+        uint8_t *ou = q->u8 + base;
+        for (int g = 0; g < 4; g++) {
+            __m256 f0 = _mm256_mul_ps(v[g * 2 + 0], vinv);
+            __m256 f1 = _mm256_mul_ps(v[g * 2 + 1], vinv);
+            __m256i i0 = _mm256_cvtps_epi32(f0);
+            __m256i i1 = _mm256_cvtps_epi32(f1);
+            __m128i s16_0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i s16_1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            __m128i s8 = _mm_max_epi8(_mm_packs_epi16(s16_0, s16_1), min_s8);
+            _mm_storeu_si128((__m128i *)(oi + g * 16), s8);
+            _mm_storeu_si128((__m128i *)(ou + g * 16), _mm_xor_si128(s8, xor_u8));
+        }
+    }
+#else
     for (int b = 0; b < nb; b++) {
         int base = b * DG_BLK;
         float tmp[DG_BLK];
@@ -811,6 +916,7 @@ static void dg_quantize_vec(const float *x, const float *w_scale, int K, DgQuant
             ou[i] = (uint8_t)(iv + 128);
         }
     }
+#endif
 }
 
 static inline float dg_dot_row_q8(
@@ -1099,9 +1205,228 @@ static inline void dg_dot_row_4toks_q8_neon(
 }
 #endif
 
+/* ============================================================================
+   3b. Persistent Lock-Free Atomic Spin-Barrier Worker Pool (Linux x86_64/ARM64)
+   ============================================================================ */
+
+#if !defined(__APPLE__)
+#define DG_MAX_WORKERS 32
+
+typedef void (*DgParFn)(int i0, int i1, void *ctx);
+
+typedef struct DgThreadPool {
+    int             n_threads;
+    pthread_t       tids[DG_MAX_WORKERS];
+    pthread_mutex_t sleep_mu;
+    pthread_cond_t  sleep_cv;
+    atomic_int      active_pass;
+    atomic_int      stop;
+    atomic_uint     job_gen;
+    atomic_uint     done_cnt;
+    int             n_items;
+    DgParFn         fn;
+    void           *ctx;
+} DgThreadPool;
+
+typedef struct {
+    DgThreadPool *pool;
+    int           tid;
+} DgWorkerArg;
+
+static inline void dg_cpu_relax(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+static void *dg_worker_main(void *arg_p) {
+    DgWorkerArg wa = *(DgWorkerArg *)arg_p;
+    free(arg_p);
+    DgThreadPool *p = wa.pool;
+    int tid = wa.tid;
+    uint32_t last_gen = 0;
+
+    for (;;) {
+        uint32_t g = atomic_load_explicit(&p->job_gen, memory_order_acquire);
+        if (g == last_gen) {
+            int spins = 0;
+            while ((g = atomic_load_explicit(&p->job_gen, memory_order_acquire)) == last_gen) {
+                if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
+                if (!atomic_load_explicit(&p->active_pass, memory_order_relaxed) && spins > 256) {
+                    pthread_mutex_lock(&p->sleep_mu);
+                    while (!atomic_load_explicit(&p->stop, memory_order_relaxed) &&
+                           !atomic_load_explicit(&p->active_pass, memory_order_relaxed) &&
+                           atomic_load_explicit(&p->job_gen, memory_order_acquire) == last_gen) {
+                        pthread_cond_wait(&p->sleep_cv, &p->sleep_mu);
+                    }
+                    pthread_mutex_unlock(&p->sleep_mu);
+                    if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
+                    break;
+                }
+                dg_cpu_relax();
+                spins++;
+                if ((spins & 4095) == 0) sched_yield();
+            }
+            if (g == last_gen) continue;
+        }
+        last_gen = g;
+        if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
+
+        int n = p->n_items;
+        int nt = p->n_threads;
+        int i0 = (int)(((int64_t)n * tid) / nt);
+        int i1 = (int)(((int64_t)n * (tid + 1)) / nt);
+        if (i0 < i1) p->fn(i0, i1, p->ctx);
+        atomic_fetch_add_explicit(&p->done_cnt, 1U, memory_order_release);
+    }
+}
+
+static void dg_pool_init(DgThreadPool *p, int req_threads) {
+    memset(p, 0, sizeof(*p));
+    int nt = req_threads;
+    if (nt <= 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        nt = (ncpu > 16) ? 16 : ((ncpu > 1) ? (int)ncpu : 1);
+    }
+    if (nt > DG_MAX_WORKERS) nt = DG_MAX_WORKERS;
+    p->n_threads = nt;
+    if (nt <= 1) return;
+    pthread_mutex_init(&p->sleep_mu, NULL);
+    pthread_cond_init(&p->sleep_cv, NULL);
+    for (int t = 1; t < nt; t++) {
+        DgWorkerArg *wa = (DgWorkerArg *)malloc(sizeof(DgWorkerArg));
+        wa->pool = p;
+        wa->tid  = t;
+        pthread_create(&p->tids[t], NULL, dg_worker_main, wa);
+    }
+}
+
+static void dg_pool_free(DgThreadPool *p) {
+    if (!p || p->n_threads <= 1) return;
+    atomic_store_explicit(&p->stop, 1, memory_order_relaxed);
+    pthread_mutex_lock(&p->sleep_mu);
+    pthread_cond_broadcast(&p->sleep_cv);
+    pthread_mutex_unlock(&p->sleep_mu);
+    atomic_fetch_add_explicit(&p->job_gen, 1U, memory_order_release);
+    for (int t = 1; t < p->n_threads; t++) pthread_join(p->tids[t], NULL);
+    pthread_mutex_destroy(&p->sleep_mu);
+    pthread_cond_destroy(&p->sleep_cv);
+    p->n_threads = 0;
+}
+
+static inline void dg_pool_begin_pass(DgThreadPool *p) {
+    if (!p || p->n_threads <= 1) return;
+    atomic_store_explicit(&p->active_pass, 1, memory_order_release);
+    pthread_mutex_lock(&p->sleep_mu);
+    pthread_cond_broadcast(&p->sleep_cv);
+    pthread_mutex_unlock(&p->sleep_mu);
+}
+
+static inline void dg_pool_end_pass(DgThreadPool *p) {
+    if (!p || p->n_threads <= 1) return;
+    atomic_store_explicit(&p->active_pass, 0, memory_order_release);
+}
+
+static inline void dg_pool_for(DgThreadPool *p, int n_items, DgParFn fn, void *ctx) {
+    if (!p || p->n_threads <= 1 || n_items <= 1) {
+        if (n_items > 0) fn(0, n_items, ctx);
+        return;
+    }
+    p->n_items = n_items;
+    p->fn      = fn;
+    p->ctx     = ctx;
+    atomic_store_explicit(&p->done_cnt, 0U, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->job_gen, 1U, memory_order_release);
+
+    int nt = p->n_threads;
+    int i1 = (int)((int64_t)n_items / nt);
+    if (i1 > 0) fn(0, i1, ctx);
+
+    uint32_t want = (uint32_t)(nt - 1);
+    while (atomic_load_explicit(&p->done_cnt, memory_order_acquire) != want) {
+        dg_cpu_relax();
+    }
+}
+
+typedef struct {
+    const DgQuantVec *qs;
+    int T;
+    const int8_t *wt;
+    const int16_t *bsum;
+    int K;
+    int nb;
+    float *out;
+    int out_stride;
+    int accum;
+} DgMatmulTask;
+
+static void dg_matmul_decode_worker(int g0, int g1, void *vctx) {
+    const DgMatmulTask *c = (const DgMatmulTask *)vctx;
+    for (int g = g0; g < g1; g++) {
+        int n4 = g * 4;
+#if defined(__AVX2__)
+        float v4[4];
+        dg_dot_4rows_q8_avx(&c->qs[0],
+            c->wt + (size_t)(n4 + 0) * (size_t)c->K, c->bsum + (size_t)(n4 + 0) * (size_t)c->nb,
+            c->wt + (size_t)(n4 + 1) * (size_t)c->K, c->bsum + (size_t)(n4 + 1) * (size_t)c->nb,
+            c->wt + (size_t)(n4 + 2) * (size_t)c->K, c->bsum + (size_t)(n4 + 2) * (size_t)c->nb,
+            c->wt + (size_t)(n4 + 3) * (size_t)c->K, c->bsum + (size_t)(n4 + 3) * (size_t)c->nb,
+            c->K, v4);
+        if (c->accum) {
+            c->out[n4 + 0] += v4[0]; c->out[n4 + 1] += v4[1]; c->out[n4 + 2] += v4[2]; c->out[n4 + 3] += v4[3];
+        } else {
+            c->out[n4 + 0]  = v4[0]; c->out[n4 + 1]  = v4[1]; c->out[n4 + 2]  = v4[2]; c->out[n4 + 3]  = v4[3];
+        }
+#else
+        for (int r = 0; r < 4; r++) {
+            int n = n4 + r;
+            float v = dg_dot_row_q8(&c->qs[0], c->wt + (size_t)n * (size_t)c->K, c->bsum + (size_t)n * (size_t)c->nb, c->K);
+            if (c->accum) c->out[n] += v; else c->out[n] = v;
+        }
+#endif
+    }
+}
+
+static void dg_matmul_prefill_worker(int n0, int n1, void *vctx) {
+    const DgMatmulTask *c = (const DgMatmulTask *)vctx;
+    for (int n = n0; n < n1; n++) {
+        const int8_t  *wr = c->wt + (size_t)n * (size_t)c->K;
+        const int16_t *br = c->bsum + (size_t)n * (size_t)c->nb;
+        int t = 0;
+#if defined(__AVX2__)
+        for (; t + 4 <= c->T; t += 4) {
+            float v4[4];
+            dg_dot_row_4toks_q8_avx(&c->qs[t], wr, br, c->K, v4);
+            if (c->accum) {
+                c->out[(size_t)(t + 0) * (size_t)c->out_stride + (size_t)n] += v4[0];
+                c->out[(size_t)(t + 1) * (size_t)c->out_stride + (size_t)n] += v4[1];
+                c->out[(size_t)(t + 2) * (size_t)c->out_stride + (size_t)n] += v4[2];
+                c->out[(size_t)(t + 3) * (size_t)c->out_stride + (size_t)n] += v4[3];
+            } else {
+                c->out[(size_t)(t + 0) * (size_t)c->out_stride + (size_t)n]  = v4[0];
+                c->out[(size_t)(t + 1) * (size_t)c->out_stride + (size_t)n]  = v4[1];
+                c->out[(size_t)(t + 2) * (size_t)c->out_stride + (size_t)n]  = v4[2];
+                c->out[(size_t)(t + 3) * (size_t)c->out_stride + (size_t)n]  = v4[3];
+            }
+        }
+#endif
+        for (; t < c->T; t++) {
+            float v = dg_dot_row_q8(&c->qs[t], wr, br, c->K);
+            if (c->accum) c->out[(size_t)t * (size_t)c->out_stride + (size_t)n] += v;
+            else          c->out[(size_t)t * (size_t)c->out_stride + (size_t)n]  = v;
+        }
+    }
+}
+#endif
+
 /* Compute Y[t, n] = dot(Q[t], W_T[n]) for t=0..T-1, n=0..N-1.
    Uses 4-row unroll on T==1 decode and 4-token unroll on T>=4 prefill! */
 static void dg_matmul_q8(
+#if !defined(__APPLE__)
+    DgThreadPool *pool,
+#endif
     const DgQuantVec *qs,
     int T,
     const int8_t *wt,
@@ -1179,67 +1504,12 @@ static void dg_matmul_q8(
             }
         }
     });
-#elif defined(__AVX2__)
-    if (T == 1 && (N & 3) == 0) {
-        #if defined(_OPENMP)
-        #pragma omp parallel for schedule(static)
-        #endif
-        for (int n4 = 0; n4 < N; n4 += 4) {
-            float v4[4];
-            dg_dot_4rows_q8_avx(&qs[0],
-                wt + (size_t)(n4 + 0) * (size_t)K, bsum + (size_t)(n4 + 0) * (size_t)nb,
-                wt + (size_t)(n4 + 1) * (size_t)K, bsum + (size_t)(n4 + 1) * (size_t)nb,
-                wt + (size_t)(n4 + 2) * (size_t)K, bsum + (size_t)(n4 + 2) * (size_t)nb,
-                wt + (size_t)(n4 + 3) * (size_t)K, bsum + (size_t)(n4 + 3) * (size_t)nb,
-                K, v4);
-            if (accum) {
-                out[n4 + 0] += v4[0]; out[n4 + 1] += v4[1]; out[n4 + 2] += v4[2]; out[n4 + 3] += v4[3];
-            } else {
-                out[n4 + 0]  = v4[0]; out[n4 + 1]  = v4[1]; out[n4 + 2]  = v4[2]; out[n4 + 3]  = v4[3];
-            }
-        }
-        return;
-    }
-    #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
-    #endif
-    for (int n = 0; n < N; n++) {
-        const int8_t  *wr = wt + (size_t)n * (size_t)K;
-        const int16_t *br = bsum + (size_t)n * (size_t)nb;
-        int t = 0;
-        for (; t + 4 <= T; t += 4) {
-            float v4[4];
-            dg_dot_row_4toks_q8_avx(&qs[t], wr, br, K, v4);
-            if (accum) {
-                out[(size_t)(t + 0) * (size_t)out_stride + (size_t)n] += v4[0];
-                out[(size_t)(t + 1) * (size_t)out_stride + (size_t)n] += v4[1];
-                out[(size_t)(t + 2) * (size_t)out_stride + (size_t)n] += v4[2];
-                out[(size_t)(t + 3) * (size_t)out_stride + (size_t)n] += v4[3];
-            } else {
-                out[(size_t)(t + 0) * (size_t)out_stride + (size_t)n]  = v4[0];
-                out[(size_t)(t + 1) * (size_t)out_stride + (size_t)n]  = v4[1];
-                out[(size_t)(t + 2) * (size_t)out_stride + (size_t)n]  = v4[2];
-                out[(size_t)(t + 3) * (size_t)out_stride + (size_t)n]  = v4[3];
-            }
-        }
-        for (; t < T; t++) {
-            float v = dg_dot_row_q8(&qs[t], wr, br, K);
-            if (accum) out[(size_t)t * (size_t)out_stride + (size_t)n] += v;
-            else       out[(size_t)t * (size_t)out_stride + (size_t)n]  = v;
-        }
-    }
 #else
-    #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
-    #endif
-    for (int n = 0; n < N; n++) {
-        const int8_t  *wr = wt + (size_t)n * (size_t)K;
-        const int16_t *br = bsum + (size_t)n * (size_t)nb;
-        for (int t = 0; t < T; t++) {
-            float v = dg_dot_row_q8(&qs[t], wr, br, K);
-            if (accum) out[(size_t)t * (size_t)out_stride + (size_t)n] += v;
-            else       out[(size_t)t * (size_t)out_stride + (size_t)n]  = v;
-        }
+    DgMatmulTask task = {qs, T, wt, bsum, K, nb, out, out_stride, accum};
+    if (T == 1 && (N & 3) == 0) {
+        dg_pool_for(pool, N >> 2, dg_matmul_decode_worker, &task);
+    } else {
+        dg_pool_for(pool, N, dg_matmul_prefill_worker, &task);
     }
 #endif
 }
@@ -1248,15 +1518,15 @@ static void dg_matmul_q8(
    4. Reusable KV-Cached Transformer Scratch & Forward Pass (Prefill + Decode)
    ============================================================================ */
 
-#define DG_PREFILL_TILE 32
+#define DG_PREFILL_TILE 64
 
 typedef struct {
     float     cos_tab[DG_MAX_SEQ][DG_HEAD_DIM / 2];
     float     sin_tab[DG_MAX_SEQ][DG_HEAD_DIM / 2];
-    /* BF16 KV cache: 24 * 1024 * 256 * 2 bytes * 2 = 25.17 MB total */
+    /* BF16 KV cache: 24 * 2048 * 256 * 2 bytes * 2 = 50.33 MB total */
     uint16_t *k_cache;
     uint16_t *v_cache;
-    /* Tile activations (allocated once, ~4 MB) */
+    /* Tile activations (allocated once) */
     float    *h;      /* [DG_PREFILL_TILE, 1024] */
     float    *xn;     /* [DG_PREFILL_TILE, 1024] */
     float    *q_buf;  /* [DG_PREFILL_TILE, 1024] */
@@ -1267,10 +1537,330 @@ typedef struct {
     float    *ff_u;   /* [DG_PREFILL_TILE, 2816] */
     float    *ff_out; /* [DG_PREFILL_TILE, 1024] */
     DgQuantVec *qvecs; /* [DG_PREFILL_TILE] */
+#if !defined(__APPLE__)
+    DgThreadPool pool;
+#endif
+#if defined(DG_ENABLE_CUDA)
+    int          cuda_ready;
+    int          cu_max_seq;
+    int          cu_slot_ready;
+    const DgModel *cu_slot_owner;
+    PcBuffer     slot_emb_scales, slot_emb_codes, slot_final_norm;
+    struct {
+        PcBuffer rms_a, rms_f, rms_q, rms_k;
+        PcBuffer sc_q, sc_k, sc_v, sc_o, sc_g, sc_u, sc_d;
+        PcBuffer wt_q, wt_k, wt_v, wt_o, wt_g, wt_u, wt_d_lo;
+    } slot_layers[DG_N_LAYERS];
+    char         cuda_device_name[128];
+    PcDeviceInfo cu_dev;
+    PcModule     cu_mod;
+    PcStream     cu_stream;
+    PcKernel     k_embed, k_rmsnorm, k_quant_vec, k_gemm_q8;
+    PcKernel     k_qk_rope_kv, k_gqa_attn, k_swiglu, k_argmax_chunks, k_argmax_final;
+    PcKernel     k_quant_qkv, k_gemm_qkv, k_quant_gu, k_gemm_gu, k_swiglu_quant;
+    PcKernel     k_gqa_splitk, k_gqa_reduce, k_rms_quant_lm;
+    PcBuffer     cu_cos, cu_sin, cu_k_cache, cu_v_cache;
+    PcBuffer     cu_tok_ids, cu_pos_buf, cu_h, cu_xn, cu_q_buf, cu_k_buf, cu_v_buf, cu_att;
+    PcBuffer     cu_ff_g, cu_ff_u, cu_q_i8x4, cu_q_sx;
+    PcBuffer     cu_q2_i8x4, cu_q2_sx, cu_q3_i8x4, cu_q3_sx;
+    PcBuffer     cu_part_ml, cu_part_o;
+    PcBuffer     cu_logits, cu_chunk_vals, cu_chunk_ids, cu_out_id;
+    PcGraph      slot_graph_1408;
+    int32_t     *cu_host_toks;
+    int32_t     *cu_host_out;
+#endif
 } DgEngine;
 
-static int dg_engine_init(DgEngine *e) {
+#if defined(DG_ENABLE_CUDA)
+static inline PcArg dg_cu_int(int64_t v) {
+    PcArg a; memset(&a, 0, sizeof(a)); a.kind = PC_ARG_INT; a.i = v; return a;
+}
+static inline PcArg dg_cu_f32(float v) {
+    PcArg a; memset(&a, 0, sizeof(a)); a.kind = PC_ARG_F32; a.f = (double)v; return a;
+}
+static inline PcArg dg_cu_view(PcBuffer buf, size_t byte_off, int64_t count) {
+    PcArg a; memset(&a, 0, sizeof(a)); a.kind = PC_ARG_VIEW; a.data = buf + (PcBuffer)byte_off; a.count = count; return a;
+}
+
+static int dg_cu_alloc_up(PcBuffer *dst, const void *src, size_t bytes, PcStream s, size_t *acc) {
+    if (pc_alloc(bytes, dst) != PC_OK) { *dst = 0; return -1; }
+    if (src && pc_upload(*dst, src, bytes, s) != PC_OK) { pc_free(*dst); *dst = 0; return -1; }
+    if (acc) *acc += bytes;
+    return 0;
+}
+
+static void dg_engine_free_cuda_slot(DgEngine *e) {
+    if (!e) return;
+    if (e->slot_graph_1408) { pc_graph_free(e->slot_graph_1408); e->slot_graph_1408 = NULL; }
+    if (e->slot_emb_scales) { pc_free(e->slot_emb_scales); e->slot_emb_scales = 0; }
+    if (e->slot_emb_codes)  { pc_free(e->slot_emb_codes);  e->slot_emb_codes  = 0; }
+    if (e->slot_final_norm) { pc_free(e->slot_final_norm); e->slot_final_norm = 0; }
+    for (int l = 0; l < DG_N_LAYERS; l++) {
+        if (e->slot_layers[l].rms_a)   { pc_free(e->slot_layers[l].rms_a);   e->slot_layers[l].rms_a   = 0; }
+        if (e->slot_layers[l].rms_f)   { pc_free(e->slot_layers[l].rms_f);   e->slot_layers[l].rms_f   = 0; }
+        if (e->slot_layers[l].rms_q)   { pc_free(e->slot_layers[l].rms_q);   e->slot_layers[l].rms_q   = 0; }
+        if (e->slot_layers[l].rms_k)   { pc_free(e->slot_layers[l].rms_k);   e->slot_layers[l].rms_k   = 0; }
+        if (e->slot_layers[l].sc_q)    { pc_free(e->slot_layers[l].sc_q);    e->slot_layers[l].sc_q    = 0; }
+        if (e->slot_layers[l].sc_k)    { pc_free(e->slot_layers[l].sc_k);    e->slot_layers[l].sc_k    = 0; }
+        if (e->slot_layers[l].sc_v)    { pc_free(e->slot_layers[l].sc_v);    e->slot_layers[l].sc_v    = 0; }
+        if (e->slot_layers[l].sc_o)    { pc_free(e->slot_layers[l].sc_o);    e->slot_layers[l].sc_o    = 0; }
+        if (e->slot_layers[l].sc_g)    { pc_free(e->slot_layers[l].sc_g);    e->slot_layers[l].sc_g    = 0; }
+        if (e->slot_layers[l].sc_u)    { pc_free(e->slot_layers[l].sc_u);    e->slot_layers[l].sc_u    = 0; }
+        if (e->slot_layers[l].sc_d)    { pc_free(e->slot_layers[l].sc_d);    e->slot_layers[l].sc_d    = 0; }
+        if (e->slot_layers[l].wt_q)    { pc_free(e->slot_layers[l].wt_q);    e->slot_layers[l].wt_q    = 0; }
+        if (e->slot_layers[l].wt_k)    { pc_free(e->slot_layers[l].wt_k);    e->slot_layers[l].wt_k    = 0; }
+        if (e->slot_layers[l].wt_v)    { pc_free(e->slot_layers[l].wt_v);    e->slot_layers[l].wt_v    = 0; }
+        if (e->slot_layers[l].wt_o)    { pc_free(e->slot_layers[l].wt_o);    e->slot_layers[l].wt_o    = 0; }
+        if (e->slot_layers[l].wt_g)    { pc_free(e->slot_layers[l].wt_g);    e->slot_layers[l].wt_g    = 0; }
+        if (e->slot_layers[l].wt_u)    { pc_free(e->slot_layers[l].wt_u);    e->slot_layers[l].wt_u    = 0; }
+        if (e->slot_layers[l].wt_d_lo) { pc_free(e->slot_layers[l].wt_d_lo); e->slot_layers[l].wt_d_lo = 0; }
+    }
+    e->cu_slot_ready = 0;
+    e->cu_slot_owner = NULL;
+}
+
+static void dg_engine_free_cuda(DgEngine *e) {
+    if (!e) return;
+    dg_engine_free_cuda_slot(e);
+    if (e->cu_cos)        { pc_free(e->cu_cos);        e->cu_cos        = 0; }
+    if (e->cu_sin)        { pc_free(e->cu_sin);        e->cu_sin        = 0; }
+    if (e->cu_k_cache)    { pc_free(e->cu_k_cache);    e->cu_k_cache    = 0; }
+    if (e->cu_v_cache)    { pc_free(e->cu_v_cache);    e->cu_v_cache    = 0; }
+    if (e->cu_tok_ids)    { pc_free(e->cu_tok_ids);    e->cu_tok_ids    = 0; }
+    if (e->cu_pos_buf)    { pc_free(e->cu_pos_buf);    e->cu_pos_buf    = 0; }
+    if (e->cu_h)          { pc_free(e->cu_h);          e->cu_h          = 0; }
+    if (e->cu_xn)         { pc_free(e->cu_xn);         e->cu_xn         = 0; }
+    if (e->cu_q_buf)      { pc_free(e->cu_q_buf);      e->cu_q_buf      = 0; }
+    if (e->cu_k_buf)      { pc_free(e->cu_k_buf);      e->cu_k_buf      = 0; }
+    if (e->cu_v_buf)      { pc_free(e->cu_v_buf);      e->cu_v_buf      = 0; }
+    if (e->cu_att)        { pc_free(e->cu_att);        e->cu_att        = 0; }
+    if (e->cu_ff_g)       { pc_free(e->cu_ff_g);       e->cu_ff_g       = 0; }
+    if (e->cu_ff_u)       { pc_free(e->cu_ff_u);       e->cu_ff_u       = 0; }
+    if (e->cu_q_i8x4)     { pc_free(e->cu_q_i8x4);     e->cu_q_i8x4     = 0; }
+    if (e->cu_q_sx)       { pc_free(e->cu_q_sx);       e->cu_q_sx       = 0; }
+    if (e->cu_q2_i8x4)    { pc_free(e->cu_q2_i8x4);    e->cu_q2_i8x4    = 0; }
+    if (e->cu_q2_sx)      { pc_free(e->cu_q2_sx);      e->cu_q2_sx      = 0; }
+    if (e->cu_q3_i8x4)    { pc_free(e->cu_q3_i8x4);    e->cu_q3_i8x4    = 0; }
+    if (e->cu_q3_sx)      { pc_free(e->cu_q3_sx);      e->cu_q3_sx      = 0; }
+    if (e->cu_part_ml)    { pc_free(e->cu_part_ml);    e->cu_part_ml    = 0; }
+    if (e->cu_part_o)     { pc_free(e->cu_part_o);     e->cu_part_o     = 0; }
+    if (e->cu_logits)     { pc_free(e->cu_logits);     e->cu_logits     = 0; }
+    if (e->cu_chunk_vals) { pc_free(e->cu_chunk_vals); e->cu_chunk_vals = 0; }
+    if (e->cu_chunk_ids)  { pc_free(e->cu_chunk_ids);  e->cu_chunk_ids  = 0; }
+    if (e->cu_out_id)     { pc_free(e->cu_out_id);     e->cu_out_id     = 0; }
+    if (e->cu_host_toks)  { pc_host_free(e->cu_host_toks); e->cu_host_toks = NULL; }
+    if (e->cu_host_out)   { pc_host_free(e->cu_host_out);  e->cu_host_out  = NULL; }
+    if (e->cu_stream)     { pc_destroy_stream(e->cu_stream); e->cu_stream = NULL; }
+    if (e->cu_mod)        { pc_unload(e->cu_mod); e->cu_mod = NULL; }
+    e->cuda_ready = 0;
+    e->cu_max_seq = 0;
+}
+
+static int dg_engine_init_cuda(DgEngine *e, int want_cuda) {
+    if (!want_cuda) return 0;
+    if (pc_open(&e->cu_dev) != PC_OK) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (pc_memory(&free_b, &total_b) != PC_OK || free_b < (255ULL << 20)) {
+        fprintf(stderr, "[dragoon] CUDA VRAM tight (free=%.0fMB < 255MB), using CPU SIMD\n", (double)free_b / (1024.0 * 1024.0));
+        return 0;
+    }
+    e->cu_max_seq = (free_b >= (520ULL << 20)) ? DG_MAX_SEQ : 1024;
+    double csec = 0.0;
+    if (pc_compile((const char *)DG_CUDA_KERNEL_SRC, DG_CUDA_KERNEL_SRC_LEN, "dragoon-coax-cuda", &e->cu_mod, &csec) != PC_OK) {
+        fprintf(stderr, "[dragoon] CUDA kernel compile failed (%s), using CPU SIMD\n", pc_log());
+        return 0;
+    }
+    pc_set_pdl(1);
+    if (pc_stream(&e->cu_stream) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_embed", &e->k_embed) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_rmsnorm", &e->k_rmsnorm) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_quant_vec", &e->k_quant_vec) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gemm_q8", &e->k_gemm_q8) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_qk_norm_rope_kv", &e->k_qk_rope_kv) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gqa_attn", &e->k_gqa_attn) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gqa_splitk", &e->k_gqa_splitk) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gqa_reduce", &e->k_gqa_reduce) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_swiglu", &e->k_swiglu) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_quant_qkv", &e->k_quant_qkv) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gemm_qkv", &e->k_gemm_qkv) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_quant_gu", &e->k_quant_gu) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_gemm_gu", &e->k_gemm_gu) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_swiglu_quant", &e->k_swiglu_quant) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_rmsnorm_quant_lm", &e->k_rms_quant_lm) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_argmax_chunks", &e->k_argmax_chunks) != PC_OK ||
+        pc_kernel(e->cu_mod, "dg_cu_argmax_final", &e->k_argmax_final) != PC_OK) {
+        fprintf(stderr, "[dragoon] CUDA kernel lookup failed (%s), using CPU SIMD\n", pc_log());
+        dg_engine_free_cuda(e);
+        return 0;
+    }
+    size_t kv_bytes = (size_t)DG_N_LAYERS * (size_t)e->cu_max_seq * DG_KV_DIM * sizeof(uint16_t);
+    size_t cs_bytes = (size_t)DG_MAX_SEQ * (DG_HEAD_DIM / 2) * sizeof(float);
+    if (dg_cu_alloc_up(&e->cu_cos, e->cos_tab, cs_bytes, e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_sin, e->sin_tab, cs_bytes, e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_k_cache, NULL, kv_bytes, e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_v_cache, NULL, kv_bytes, e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_tok_ids, NULL, DG_PREFILL_TILE * sizeof(int32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_pos_buf, NULL, sizeof(int32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_h, NULL, (size_t)DG_PREFILL_TILE * DG_D_MODEL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_xn, NULL, (size_t)DG_PREFILL_TILE * DG_D_MODEL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q_buf, NULL, (size_t)DG_PREFILL_TILE * DG_D_MODEL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_k_buf, NULL, (size_t)DG_PREFILL_TILE * DG_KV_DIM * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_v_buf, NULL, (size_t)DG_PREFILL_TILE * DG_KV_DIM * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_att, NULL, (size_t)DG_PREFILL_TILE * DG_D_MODEL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_ff_g, NULL, (size_t)DG_PREFILL_TILE * DG_D_FF_FULL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_ff_u, NULL, (size_t)DG_PREFILL_TILE * DG_D_FF_FULL * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q_i8x4, NULL, (size_t)DG_PREFILL_TILE * (DG_D_FF_FULL / 4) * sizeof(uint32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q_sx, NULL, (size_t)DG_PREFILL_TILE * (DG_D_FF_FULL / DG_BLK) * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q2_i8x4, NULL, (size_t)DG_PREFILL_TILE * (DG_D_MODEL / 4) * sizeof(uint32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q2_sx, NULL, (size_t)DG_PREFILL_TILE * (DG_D_MODEL / DG_BLK) * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q3_i8x4, NULL, (size_t)DG_PREFILL_TILE * (DG_D_MODEL / 4) * sizeof(uint32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_q3_sx, NULL, (size_t)DG_PREFILL_TILE * (DG_D_MODEL / DG_BLK) * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_part_ml, NULL, 512 * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_part_o, NULL, 256 * 64 * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_logits, NULL, (size_t)DG_VOCAB * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_chunk_vals, NULL, 32 * sizeof(float), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_chunk_ids, NULL, 32 * sizeof(int32_t), e->cu_stream, NULL) != 0 ||
+        dg_cu_alloc_up(&e->cu_out_id, NULL, sizeof(int32_t), e->cu_stream, NULL) != 0 ||
+        pc_host_alloc((DG_MAX_SEQ + 4) * sizeof(int32_t), (void **)&e->cu_host_toks) != PC_OK ||
+        pc_host_alloc(sizeof(int32_t), (void **)&e->cu_host_out) != PC_OK) {
+        fprintf(stderr, "[dragoon] CUDA scratch alloc failed, using CPU SIMD\n");
+        dg_engine_free_cuda(e);
+        return 0;
+    }
+    /* When free VRAM is 255..680 MB (e.g. alongside a resident 35B LLM), preallocate a single 192 MB
+       shared half-FFN (1408) slot so any Dragoon model runs on GPU with zero OOM risk. */
+    size_t post_free = 0;
+    if (pc_memory(&post_free, &total_b) == PC_OK && post_free >= (215ULL << 20) && post_free < (680ULL << 20)) {
+        PcStream s = e->cu_stream;
+        int ok = 1;
+        if (dg_cu_alloc_up(&e->slot_emb_scales, NULL, (size_t)DG_VOCAB * sizeof(float), s, NULL) != 0 ||
+            dg_cu_alloc_up(&e->slot_emb_codes,  NULL, (size_t)DG_VOCAB * DG_D_MODEL, s, NULL) != 0 ||
+            dg_cu_alloc_up(&e->slot_final_norm, NULL, (size_t)DG_D_MODEL * sizeof(float), s, NULL) != 0) ok = 0;
+        for (int l = 0; l < DG_N_LAYERS && ok; l++) {
+            if (dg_cu_alloc_up(&e->slot_layers[l].rms_a, NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].rms_f, NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].rms_q, NULL,   64 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].rms_k, NULL,   64 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_q,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_k,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_v,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_o,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_g,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_u,  NULL, 1024 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].sc_d,  NULL, 1408 * sizeof(float), s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_q,  NULL, 1024ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_k,  NULL,  256ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_v,  NULL,  256ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_o,  NULL, 1024ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_g,  NULL, 1408ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_u,  NULL, 1408ULL * 1024, s, NULL) != 0 ||
+                dg_cu_alloc_up(&e->slot_layers[l].wt_d_lo, NULL, 1024ULL * 1408, s, NULL) != 0) ok = 0;
+        }
+        if (ok) {
+            e->cu_slot_ready = 1;
+        } else {
+            dg_engine_free_cuda_slot(e);
+        }
+    }
+    pc_sync_stream(e->cu_stream);
+    snprintf(e->cuda_device_name, sizeof(e->cuda_device_name), "%s", e->cu_dev.name);
+    e->cuda_ready = 1;
+    fprintf(stderr, "[dragoon] initialized pure-Coax CUDA dp4a backend on %s (compile=%.1fms, maxSeq=%d, sharedSlot=%d, free=%.0fMB)\n",
+            e->cuda_device_name, csec * 1000.0, e->cu_max_seq, e->cu_slot_ready, (double)free_b / (1024.0 * 1024.0));
+    return 1;
+}
+
+static int dg_cuda_ensure_slot_model(DgEngine *e, const DgModel *m) {
+    if (!e->cu_slot_ready) return 0;
+    if (e->cu_slot_owner == m) return 1;
+    if (e->slot_graph_1408) {
+        pc_graph_free(e->slot_graph_1408);
+        e->slot_graph_1408 = NULL;
+    }
+    PcStream s = e->cu_stream;
+    pc_upload(e->slot_emb_scales, m->emb_scales, (size_t)DG_VOCAB * sizeof(float), s);
+    pc_upload(e->slot_emb_codes,  m->emb_codes,  (size_t)DG_VOCAB * DG_D_MODEL, s);
+    pc_upload(e->slot_final_norm, m->final_norm, (size_t)DG_D_MODEL * sizeof(float), s);
+    for (int l = 0; l < DG_N_LAYERS; l++) {
+        const DgLayer *ly = &m->layers[l];
+        pc_upload(e->slot_layers[l].rms_a, ly->rms_a, 1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].rms_f, ly->rms_f, 1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].rms_q, ly->rms_q,   64 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].rms_k, ly->rms_k,   64 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_q,  ly->sc_q,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_k,  ly->sc_k,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_v,  ly->sc_v,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_o,  ly->sc_o,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_g,  ly->sc_g,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_u,  ly->sc_u,  1024 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].sc_d,  ly->sc_d,  1408 * sizeof(float), s);
+        pc_upload(e->slot_layers[l].wt_q,  ly->wt_q,  1024ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_k,  ly->wt_k,   256ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_v,  ly->wt_v,   256ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_o,  ly->wt_o,  1024ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_g,  ly->wt_g,  1408ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_u,  ly->wt_u,  1408ULL * 1024, s);
+        pc_upload(e->slot_layers[l].wt_d_lo, ly->wt_d_lo, 1024ULL * 1408, s);
+    }
+    e->cu_slot_owner = m;
+    return 1;
+}
+
+static int dg_model_upload_cuda(DgModel *m, DgEngine *e) {
+    if (!e || !e->cuda_ready || !m || !m->loaded || e->cu_slot_ready) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (pc_memory(&free_b, &total_b) != PC_OK || free_b < (360ULL << 20)) {
+        fprintf(stderr, "[dragoon] skipping GPU upload for %s (free=%.0fMB < 360MB), will run on CPU\n",
+                m->path, (double)free_b / (1024.0 * 1024.0));
+        return 0;
+    }
+    size_t acc = 0;
+    PcStream s = e->cu_stream;
+    if (dg_cu_alloc_up(&m->cu_emb_scales, m->emb_scales, (size_t)DG_VOCAB * sizeof(float), s, &acc) != 0 ||
+        dg_cu_alloc_up(&m->cu_emb_codes,  m->emb_codes,  (size_t)DG_VOCAB * DG_D_MODEL, s, &acc) != 0 ||
+        dg_cu_alloc_up(&m->cu_final_norm, m->final_norm, (size_t)DG_D_MODEL * sizeof(float), s, &acc) != 0) {
+        dg_model_free_cuda(m);
+        return 0;
+    }
+    for (int l = 0; l < DG_N_LAYERS; l++) {
+        DgLayer *ly = &m->layers[l];
+        if (dg_cu_alloc_up(&ly->cu_rms_a, ly->rms_a, 1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_rms_f, ly->rms_f, 1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_rms_q, ly->rms_q,   64 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_rms_k, ly->rms_k,   64 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_q,  ly->sc_q,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_k,  ly->sc_k,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_v,  ly->sc_v,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_o,  ly->sc_o,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_g,  ly->sc_g,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_u,  ly->sc_u,  1024 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_sc_d,  ly->sc_d,  2816 * sizeof(float), s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_q,  ly->wt_q,  1024ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_k,  ly->wt_k,   256ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_v,  ly->wt_v,   256ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_o,  ly->wt_o,  1024ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_g,  ly->wt_g,  2816ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_u,  ly->wt_u,  2816ULL * 1024, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_d_lo, ly->wt_d_lo, 1024ULL * 1408, s, &acc) != 0 ||
+            dg_cu_alloc_up(&ly->cu_wt_d_hi, ly->wt_d_hi, 1024ULL * 1408, s, &acc) != 0) {
+            dg_model_free_cuda(m);
+            return 0;
+        }
+    }
+    pc_sync_stream(s);
+    m->cu_vram_bytes = acc;
+    m->gpu_loaded = 1;
+    return 1;
+}
+#endif
+
+static int dg_engine_init(DgEngine *e, int req_threads) {
     memset(e, 0, sizeof(*e));
+#if !defined(__APPLE__)
+    dg_pool_init(&e->pool, req_threads);
+#else
+    (void)req_threads;
+#endif
     float inv_freq[DG_HEAD_DIM / 2];
     for (int i = 0; i < DG_HEAD_DIM / 2; i++) {
         inv_freq[i] = 1.0f / powf(DG_ROPE_THETA, (float)(2 * i) / (float)DG_HEAD_DIM);
@@ -1303,6 +1893,12 @@ static int dg_engine_init(DgEngine *e) {
 }
 
 static void dg_engine_free(DgEngine *e) {
+#if defined(DG_ENABLE_CUDA)
+    dg_engine_free_cuda(e);
+#endif
+#if !defined(__APPLE__)
+    dg_pool_free(&e->pool);
+#endif
     free(e->k_cache); free(e->v_cache); free(e->h); free(e->xn);
     free(e->q_buf); free(e->k_buf); free(e->v_buf); free(e->att);
     free(e->ff_g); free(e->ff_u); free(e->ff_out); free(e->qvecs);
@@ -1327,6 +1923,93 @@ static void dg_apply_rope(float *v, const float *c, const float *s) {
 
 /* Forward pass for T tokens starting at pos0 (T <= DG_PREFILL_TILE).
    Returns greedy argmax token ID for the LAST token (pos0 + T - 1) if want_next_tok != 0. */
+#if !defined(__APPLE__)
+typedef struct {
+    const DgEngine *e;
+    const uint16_t *kl_base;
+    const uint16_t *vl_base;
+    int pos0;
+    float attn_scale;
+} DgAttnTask;
+
+static void dg_attn_worker(int idx0, int idx1, void *vctx) {
+    const DgAttnTask *at = (const DgAttnTask *)vctx;
+    const DgEngine *e = at->e;
+    for (int idx = idx0; idx < idx1; idx++) {
+        int t  = idx >> 4;
+        int hd = idx & 15;
+        int pos = at->pos0 + t;
+        int kvh = hd >> 2;
+        const float *qh = e->q_buf + (size_t)t * DG_D_MODEL + hd * DG_HEAD_DIM;
+        float *oh = e->att + (size_t)t * DG_D_MODEL + hd * DG_HEAD_DIM;
+        float scores[DG_MAX_SEQ];
+        float max_sc = -1e30f;
+        for (int sp = 0; sp <= pos; sp++) {
+            const uint16_t *kc = at->kl_base + (size_t)sp * DG_KV_DIM + kvh * DG_HEAD_DIM;
+            float dot = 0.0f;
+            for (int d = 0; d < DG_HEAD_DIM; d++) dot += qh[d] * dg_bf16_to_f32(kc[d]);
+            float sc = dot * at->attn_scale;
+            scores[sp] = sc;
+            if (sc > max_sc) max_sc = sc;
+        }
+        float sum_exp = 0.0f;
+        for (int sp = 0; sp <= pos; sp++) {
+            float ex = expf(scores[sp] - max_sc);
+            scores[sp] = ex;
+            sum_exp += ex;
+        }
+        float inv_sum = 1.0f / sum_exp;
+        for (int d = 0; d < DG_HEAD_DIM; d++) oh[d] = 0.0f;
+        for (int sp = 0; sp <= pos; sp++) {
+            float w = scores[sp] * inv_sum;
+            const uint16_t *vc = at->vl_base + (size_t)sp * DG_KV_DIM + kvh * DG_HEAD_DIM;
+            for (int d = 0; d < DG_HEAD_DIM; d++) oh[d] += w * dg_bf16_to_f32(vc[d]);
+        }
+    }
+}
+
+typedef struct {
+    const DgModel *m;
+    const DgQuantVec *qh;
+    float *c_val;
+    int32_t *c_id;
+} DgArgmaxTask;
+
+static void dg_argmax_worker(int c0, int c1, void *vctx) {
+    const DgArgmaxTask *at = (const DgArgmaxTask *)vctx;
+    const DgModel *m = at->m;
+    for (int c = c0; c < c1; c++) {
+        int v0 = c * 1024;
+        float bv = -1e30f;
+        int32_t bi = v0;
+#if defined(__AVX2__)
+        for (int v = v0; v < v0 + 1024; v += 4) {
+            float l4[4];
+            dg_dot_4rows_q8_avx(at->qh,
+                m->emb_codes + (size_t)(v + 0) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 0) * (DG_D_MODEL / DG_BLK),
+                m->emb_codes + (size_t)(v + 1) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 1) * (DG_D_MODEL / DG_BLK),
+                m->emb_codes + (size_t)(v + 2) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 2) * (DG_D_MODEL / DG_BLK),
+                m->emb_codes + (size_t)(v + 3) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 3) * (DG_D_MODEL / DG_BLK),
+                DG_D_MODEL, l4);
+            for (int k = 0; k < 4; k++) {
+                float lg = m->emb_scales[v + k] * l4[k];
+                if (lg > bv) { bv = lg; bi = v + k; }
+            }
+        }
+#else
+        for (int v = v0; v < v0 + 1024; v++) {
+            float sc = m->emb_scales[v];
+            float lg = sc * dg_dot_row_q8(at->qh, m->emb_codes + (size_t)v * DG_D_MODEL,
+                                          m->emb_bsum + (size_t)v * (DG_D_MODEL / DG_BLK), DG_D_MODEL);
+            if (lg > bv) { bv = lg; bi = v; }
+        }
+#endif
+        at->c_val[c] = bv;
+        at->c_id[c]  = bi;
+    }
+}
+#endif
+
 static int32_t dg_forward_tile(
     DgEngine *e,
     const DgModel *m,
@@ -1334,11 +2017,313 @@ static int32_t dg_forward_tile(
     int T,
     int pos0,
     int ffn_width,
-    int want_next_tok
+    int want_next_tok,
+    int use_cuda
 ) {
     if (!e || !m || !toks || T <= 0 || T > DG_PREFILL_TILE || pos0 < 0 || pos0 + T > DG_MAX_SEQ) {
         return -1;
     }
+#if defined(DG_ENABLE_CUDA)
+    if (use_cuda && e->cuda_ready && pos0 + T <= e->cu_max_seq) {
+        PcStream s = e->cu_stream;
+        const int64_t kv_tot_u16 = (int64_t)DG_N_LAYERS * e->cu_max_seq * DG_KV_DIM;
+        const int64_t cs_tot_f32 = (int64_t)DG_MAX_SEQ * (DG_HEAD_DIM / 2);
+        const int64_t t_groups   = (T + 3) >> 2;
+        const float   attn_sc    = 1.0f / sqrtf((float)DG_HEAD_DIM);
+        PcBuffer b_emb_sc = m->gpu_loaded ? m->cu_emb_scales : e->slot_emb_scales;
+        PcBuffer b_emb_cd = m->gpu_loaded ? m->cu_emb_codes  : e->slot_emb_codes;
+        PcBuffer b_fnorm  = m->gpu_loaded ? m->cu_final_norm : e->slot_final_norm;
+
+        /* Use pos0-indexed pinned host slice so async multi-tile prefill DMAs never alias! */
+        memcpy(e->cu_host_toks + pos0, toks, (size_t)T * sizeof(int32_t));
+        pc_upload(e->cu_tok_ids, e->cu_host_toks + pos0, (size_t)T * sizeof(int32_t), s);
+        if (T == 1 && want_next_tok) {
+            e->cu_host_toks[DG_MAX_SEQ] = pos0;
+            pc_upload(e->cu_pos_buf, &e->cu_host_toks[DG_MAX_SEQ], sizeof(int32_t), s);
+        }
+
+        PcGraph *g_slot = NULL;
+        if (T == 1 && want_next_tok) {
+            g_slot = m->gpu_loaded
+                ? (ffn_width == DG_D_FF_FULL ? &((DgModel *)m)->cu_graph_2816 : &((DgModel *)m)->cu_graph_1408)
+                : &e->slot_graph_1408;
+            if (*g_slot != NULL) {
+                pc_replay(*g_slot, s);
+                pc_download(e->cu_host_out, e->cu_out_id, sizeof(int32_t), s);
+                pc_sync_stream(s);
+                return e->cu_host_out[0];
+            }
+        }
+
+        int capturing = 0;
+        if (g_slot != NULL && pc_capture_begin(s) == PC_OK) {
+            capturing = 1;
+        }
+        int use_pos_buf = capturing ? 1 : 0;
+        int k_pos_arg   = capturing ? 0 : pos0;
+
+        {
+            PcArg a[5] = {
+                dg_cu_int(T),
+                dg_cu_view(e->cu_tok_ids, 0, T),
+                dg_cu_view(b_emb_sc, 0, DG_VOCAB),
+                dg_cu_view(b_emb_cd, 0, (int64_t)DG_VOCAB * (DG_D_MODEL / 4)),
+                dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL)
+            };
+            pc_launch(e->k_embed, (int64_t)T * 256, 256, a, 5, s);
+        }
+
+        for (int l = 0; l < DG_N_LAYERS; l++) {
+            const DgLayer *ly = &m->layers[l];
+            int64_t kv_loff = (int64_t)l * e->cu_max_seq * DG_KV_DIM;
+            PcBuffer c_rms_a = m->gpu_loaded ? ly->cu_rms_a : e->slot_layers[l].rms_a;
+            PcBuffer c_rms_f = m->gpu_loaded ? ly->cu_rms_f : e->slot_layers[l].rms_f;
+            PcBuffer c_rms_q = m->gpu_loaded ? ly->cu_rms_q : e->slot_layers[l].rms_q;
+            PcBuffer c_rms_k = m->gpu_loaded ? ly->cu_rms_k : e->slot_layers[l].rms_k;
+            PcBuffer c_sc_q  = m->gpu_loaded ? ly->cu_sc_q  : e->slot_layers[l].sc_q;
+            PcBuffer c_sc_k  = m->gpu_loaded ? ly->cu_sc_k  : e->slot_layers[l].sc_k;
+            PcBuffer c_sc_v  = m->gpu_loaded ? ly->cu_sc_v  : e->slot_layers[l].sc_v;
+            PcBuffer c_sc_o  = m->gpu_loaded ? ly->cu_sc_o  : e->slot_layers[l].sc_o;
+            PcBuffer c_sc_g  = m->gpu_loaded ? ly->cu_sc_g  : e->slot_layers[l].sc_g;
+            PcBuffer c_sc_u  = m->gpu_loaded ? ly->cu_sc_u  : e->slot_layers[l].sc_u;
+            PcBuffer c_sc_d  = m->gpu_loaded ? ly->cu_sc_d  : e->slot_layers[l].sc_d;
+            PcBuffer c_wt_q  = m->gpu_loaded ? ly->cu_wt_q  : e->slot_layers[l].wt_q;
+            PcBuffer c_wt_k  = m->gpu_loaded ? ly->cu_wt_k  : e->slot_layers[l].wt_k;
+            PcBuffer c_wt_v  = m->gpu_loaded ? ly->cu_wt_v  : e->slot_layers[l].wt_v;
+            PcBuffer c_wt_o  = m->gpu_loaded ? ly->cu_wt_o  : e->slot_layers[l].wt_o;
+            PcBuffer c_wt_g  = m->gpu_loaded ? ly->cu_wt_g  : e->slot_layers[l].wt_g;
+            PcBuffer c_wt_u  = m->gpu_loaded ? ly->cu_wt_u  : e->slot_layers[l].wt_u;
+            PcBuffer c_wt_dl = m->gpu_loaded ? ly->cu_wt_d_lo : e->slot_layers[l].wt_d_lo;
+            const int64_t q16_u32 = (int64_t)T * 256;
+            const int64_t q16_sx  = (int64_t)T * 16;
+
+            /* Fused Pre-attention RMSNorm + Parallel 3x Q/K/V SmoothQuant + Fused QKV GEMM */
+            {
+                PcArg rq[13] = {
+                    dg_cu_int(q16_sx), dg_cu_f32(m->rms_eps),
+                    dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(c_rms_a, 0, DG_D_MODEL),
+                    dg_cu_view(c_sc_q, 0, DG_D_MODEL),
+                    dg_cu_view(c_sc_k, 0, DG_D_MODEL),
+                    dg_cu_view(c_sc_v, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32), dg_cu_view(e->cu_q_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q2_i8x4, 0, q16_u32), dg_cu_view(e->cu_q2_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q3_i8x4, 0, q16_u32), dg_cu_view(e->cu_q3_sx, 0, q16_sx)
+                };
+                pc_launch_warps(e->k_quant_qkv, q16_sx, 128, rq, 13, s);
+
+                PcArg mq[13] = {
+                    dg_cu_int(T),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32), dg_cu_view(e->cu_q_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q2_i8x4, 0, q16_u32), dg_cu_view(e->cu_q2_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q3_i8x4, 0, q16_u32), dg_cu_view(e->cu_q3_sx, 0, q16_sx),
+                    dg_cu_view(c_wt_q, 0, 1024LL * 256),
+                    dg_cu_view(c_wt_k, 0,  256LL * 256),
+                    dg_cu_view(c_wt_v, 0,  256LL * 256),
+                    dg_cu_view(e->cu_q_buf, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(e->cu_k_buf, 0, (int64_t)T * DG_KV_DIM),
+                    dg_cu_view(e->cu_v_buf, 0, (int64_t)T * DG_KV_DIM)
+                };
+                pc_launch_warps(e->k_gemm_qkv, 1536LL * t_groups, 128, mq, 13, s);
+            }
+
+            /* Q/K RMSNorm + Split-Half RoPE + BF16 KV cache write */
+            {
+                PcArg a[15] = {
+                    dg_cu_int(T), dg_cu_int(use_pos_buf), dg_cu_int(k_pos_arg), dg_cu_int(kv_loff), dg_cu_f32(m->rms_eps),
+                    dg_cu_view(e->cu_pos_buf, 0, 1),
+                    dg_cu_view(e->cu_q_buf, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(e->cu_k_buf, 0, (int64_t)T * DG_KV_DIM),
+                    dg_cu_view(e->cu_v_buf, 0, (int64_t)T * DG_KV_DIM),
+                    dg_cu_view(c_rms_q, 0, DG_HEAD_DIM),
+                    dg_cu_view(c_rms_k, 0, DG_HEAD_DIM),
+                    dg_cu_view(e->cu_cos, 0, cs_tot_f32),
+                    dg_cu_view(e->cu_sin, 0, cs_tot_f32),
+                    dg_cu_view(e->cu_k_cache, 0, kv_tot_u16),
+                    dg_cu_view(e->cu_v_cache, 0, kv_tot_u16)
+                };
+                pc_launch_warps(e->k_qk_rope_kv, (int64_t)T * 20, 128, a, 15, s);
+            }
+
+            /* Causal Online-Softmax GQA (16-way Flash-Decoding Split-K for T=1 decode) */
+            if (T == 1) {
+                PcArg sk[10] = {
+                    dg_cu_int(use_pos_buf), dg_cu_int(k_pos_arg), dg_cu_int(kv_loff), dg_cu_f32(attn_sc),
+                    dg_cu_view(e->cu_pos_buf, 0, 1),
+                    dg_cu_view(e->cu_q_buf, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_k_cache, 0, kv_tot_u16),
+                    dg_cu_view(e->cu_v_cache, 0, kv_tot_u16),
+                    dg_cu_view(e->cu_part_ml, 0, 512),
+                    dg_cu_view(e->cu_part_o, 0, 256 * 64)
+                };
+                pc_launch_warps(e->k_gqa_splitk, 256, 128, sk, 10, s);
+
+                PcArg rd[3] = {
+                    dg_cu_view(e->cu_part_ml, 0, 512),
+                    dg_cu_view(e->cu_part_o, 0, 256 * 64),
+                    dg_cu_view(e->cu_att, 0, DG_D_MODEL)
+                };
+                pc_launch_warps(e->k_gqa_reduce, 16, 128, rd, 3, s);
+            } else {
+                PcArg a[10] = {
+                    dg_cu_int(T), dg_cu_int(use_pos_buf), dg_cu_int(k_pos_arg), dg_cu_int(kv_loff), dg_cu_f32(attn_sc),
+                    dg_cu_view(e->cu_pos_buf, 0, 1),
+                    dg_cu_view(e->cu_q_buf, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(e->cu_k_cache, 0, kv_tot_u16),
+                    dg_cu_view(e->cu_v_cache, 0, kv_tot_u16),
+                    dg_cu_view(e->cu_att, 0, (int64_t)T * DG_D_MODEL)
+                };
+                pc_launch_warps(e->k_gqa_attn, (int64_t)T * 16, 128, a, 10, s);
+            }
+
+            /* O projection + residual */
+            {
+                PcArg qa[9] = {
+                    dg_cu_int(T * 16), dg_cu_int(16), dg_cu_int(DG_D_MODEL), dg_cu_int(0), dg_cu_int(1),
+                    dg_cu_view(e->cu_att, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(c_sc_o, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32),
+                    dg_cu_view(e->cu_q_sx, 0, q16_sx)
+                };
+                pc_launch_warps(e->k_quant_vec, (int64_t)T * 16, 128, qa, 9, s);
+                PcArg ma[11] = {
+                    dg_cu_int(DG_D_MODEL), dg_cu_int(T), dg_cu_int(16), dg_cu_int(DG_D_MODEL), dg_cu_int(1), dg_cu_int(0),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32),
+                    dg_cu_view(e->cu_q_sx, 0, q16_sx),
+                    dg_cu_view(c_wt_o, 0, 1024LL * 256),
+                    dg_cu_view(b_fnorm, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL)
+                };
+                pc_launch_warps(e->k_gemm_q8, 1024LL * t_groups, 128, ma, 11, s);
+            }
+
+            /* Fused Pre-FFN RMSNorm + Parallel 2x Gate/Up SmoothQuant + Fused Gate/Up GEMM */
+            {
+                PcArg rg[10] = {
+                    dg_cu_int(q16_sx), dg_cu_f32(m->rms_eps),
+                    dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL),
+                    dg_cu_view(c_rms_f, 0, DG_D_MODEL),
+                    dg_cu_view(c_sc_g, 0, DG_D_MODEL),
+                    dg_cu_view(c_sc_u, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32), dg_cu_view(e->cu_q_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q2_i8x4, 0, q16_u32), dg_cu_view(e->cu_q2_sx, 0, q16_sx)
+                };
+                pc_launch_warps(e->k_quant_gu, q16_sx, 128, rg, 10, s);
+
+                PcArg mg[10] = {
+                    dg_cu_int(ffn_width), dg_cu_int(T),
+                    dg_cu_view(e->cu_q_i8x4, 0, q16_u32), dg_cu_view(e->cu_q_sx, 0, q16_sx),
+                    dg_cu_view(e->cu_q2_i8x4, 0, q16_u32), dg_cu_view(e->cu_q2_sx, 0, q16_sx),
+                    dg_cu_view(c_wt_g, 0, (int64_t)ffn_width * 256),
+                    dg_cu_view(c_wt_u, 0, (int64_t)ffn_width * 256),
+                    dg_cu_view(e->cu_ff_g, 0, (int64_t)T * DG_D_FF_FULL),
+                    dg_cu_view(e->cu_ff_u, 0, (int64_t)T * DG_D_FF_FULL)
+                };
+                pc_launch_warps(e->k_gemm_gu, (int64_t)(ffn_width * 2) * t_groups, 128, mg, 10, s);
+            }
+
+            /* Fused SwiGLU + W_down SmoothQuant + W_down GEMM */
+            {
+                const int64_t tb22 = (int64_t)T * 22;
+                PcArg sq0[8] = {
+                    dg_cu_int(tb22), dg_cu_int(22), dg_cu_int(0),
+                    dg_cu_view(e->cu_ff_g, 0, (int64_t)T * DG_D_FF_FULL),
+                    dg_cu_view(e->cu_ff_u, 0, (int64_t)T * DG_D_FF_FULL),
+                    dg_cu_view(c_sc_d, 0, DG_D_FF_HALF),
+                    dg_cu_view(e->cu_q_i8x4, 0, tb22 * 16),
+                    dg_cu_view(e->cu_q_sx, 0, tb22)
+                };
+                pc_launch_warps(e->k_swiglu_quant, tb22, 128, sq0, 8, s);
+
+                PcArg md0[11] = {
+                    dg_cu_int(DG_D_MODEL), dg_cu_int(T), dg_cu_int(22), dg_cu_int(DG_D_MODEL), dg_cu_int(1), dg_cu_int(0),
+                    dg_cu_view(e->cu_q_i8x4, 0, tb22 * 16),
+                    dg_cu_view(e->cu_q_sx, 0, tb22),
+                    dg_cu_view(c_wt_dl, 0, 1024LL * 22 * 16),
+                    dg_cu_view(b_fnorm, 0, DG_D_MODEL),
+                    dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL)
+                };
+                pc_launch_warps(e->k_gemm_q8, 1024LL * t_groups, 128, md0, 11, s);
+
+                if (ffn_width == DG_D_FF_FULL && m->gpu_loaded) {
+                    PcArg sq1[8] = {
+                        dg_cu_int(tb22), dg_cu_int(22), dg_cu_int(DG_D_FF_HALF),
+                        dg_cu_view(e->cu_ff_g, 0, (int64_t)T * DG_D_FF_FULL),
+                        dg_cu_view(e->cu_ff_u, 0, (int64_t)T * DG_D_FF_FULL),
+                        dg_cu_view(ly->cu_sc_d, 0, DG_D_FF_FULL),
+                        dg_cu_view(e->cu_q_i8x4, 0, tb22 * 16),
+                        dg_cu_view(e->cu_q_sx, 0, tb22)
+                    };
+                    pc_launch_warps(e->k_swiglu_quant, tb22, 128, sq1, 8, s);
+
+                    PcArg md1[11] = {
+                        dg_cu_int(DG_D_MODEL), dg_cu_int(T), dg_cu_int(22), dg_cu_int(DG_D_MODEL), dg_cu_int(1), dg_cu_int(0),
+                        dg_cu_view(e->cu_q_i8x4, 0, tb22 * 16),
+                        dg_cu_view(e->cu_q_sx, 0, tb22),
+                        dg_cu_view(ly->cu_wt_d_hi, 0, 1024LL * 22 * 16),
+                        dg_cu_view(b_fnorm, 0, DG_D_MODEL),
+                        dg_cu_view(e->cu_h, 0, (int64_t)T * DG_D_MODEL)
+                    };
+                    pc_launch_warps(e->k_gemm_q8, 1024LL * t_groups, 128, md1, 11, s);
+                }
+            }
+        }
+
+        if (!want_next_tok) return -1;
+
+        /* Fused Final RMSNorm + Tied Embedding LM Head + Greedy Argmax */
+        {
+            size_t last_off = (size_t)(T - 1) * DG_D_MODEL * sizeof(float);
+            int nb = DG_D_MODEL / DG_BLK;
+            PcArg rlm[5] = {
+                dg_cu_f32(m->rms_eps),
+                dg_cu_view(e->cu_h, last_off, DG_D_MODEL),
+                dg_cu_view(b_fnorm, 0, DG_D_MODEL),
+                dg_cu_view(e->cu_q_i8x4, 0, nb * 16),
+                dg_cu_view(e->cu_q_sx, 0, nb)
+            };
+            pc_launch_warps(e->k_rms_quant_lm, nb, 128, rlm, 5, s);
+
+            PcArg lm[11] = {
+                dg_cu_int(DG_VOCAB), dg_cu_int(1), dg_cu_int(nb), dg_cu_int(DG_VOCAB), dg_cu_int(0), dg_cu_int(1),
+                dg_cu_view(e->cu_q_i8x4, 0, nb * 16),
+                dg_cu_view(e->cu_q_sx, 0, nb),
+                dg_cu_view(b_emb_cd, 0, (int64_t)DG_VOCAB * nb * 16),
+                dg_cu_view(b_emb_sc, 0, DG_VOCAB),
+                dg_cu_view(e->cu_logits, 0, DG_VOCAB)
+            };
+            pc_launch_warps(e->k_gemm_q8, DG_VOCAB, 128, lm, 11, s);
+
+            PcArg ac[3] = {
+                dg_cu_view(e->cu_logits, 0, DG_VOCAB),
+                dg_cu_view(e->cu_chunk_vals, 0, 32),
+                dg_cu_view(e->cu_chunk_ids, 0, 32)
+            };
+            pc_launch_warps(e->k_argmax_chunks, 32, 128, ac, 3, s);
+
+            PcArg af[3] = {
+                dg_cu_view(e->cu_chunk_vals, 0, 32),
+                dg_cu_view(e->cu_chunk_ids, 0, 32),
+                dg_cu_view(e->cu_out_id, 0, 1)
+            };
+            pc_launch_warps(e->k_argmax_final, 1, 32, af, 3, s);
+
+            if (capturing && g_slot != NULL) {
+                if (pc_capture_end(s, g_slot) == PC_OK && *g_slot != NULL) {
+                    pc_replay(*g_slot, s);
+                } else {
+                    pc_capture_abort(s);
+                }
+            }
+
+            pc_download(e->cu_host_out, e->cu_out_id, sizeof(int32_t), s);
+            pc_sync_stream(s);
+            return e->cu_host_out[0];
+        }
+    }
+#else
+    (void)use_cuda;
+#endif
     /* 1. Embedding lookup */
     for (int t = 0; t < T; t++) {
         int32_t id = toks[t];
@@ -1363,15 +2348,20 @@ static int32_t dg_forward_tile(
                        e->xn + (size_t)t * DG_D_MODEL);
         }
 
+#if defined(__APPLE__)
+#define DG_MM_POOL_ARG
+#else
+#define DG_MM_POOL_ARG &e->pool,
+#endif
         /* Q, K, V projections (separate per-matrix scales) */
         for (int t = 0; t < T; t++) dg_quantize_vec(e->xn + (size_t)t * DG_D_MODEL, ly->sc_q, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_q, ly->bs_q, DG_D_MODEL, DG_D_MODEL, e->q_buf, DG_D_MODEL, 0);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_q, ly->bs_q, DG_D_MODEL, DG_D_MODEL, e->q_buf, DG_D_MODEL, 0);
 
         for (int t = 0; t < T; t++) dg_quantize_vec(e->xn + (size_t)t * DG_D_MODEL, ly->sc_k, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_k, ly->bs_k, DG_D_MODEL, DG_KV_DIM, e->k_buf, DG_KV_DIM, 0);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_k, ly->bs_k, DG_D_MODEL, DG_KV_DIM, e->k_buf, DG_KV_DIM, 0);
 
         for (int t = 0; t < T; t++) dg_quantize_vec(e->xn + (size_t)t * DG_D_MODEL, ly->sc_v, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_v, ly->bs_v, DG_D_MODEL, DG_KV_DIM, e->v_buf, DG_KV_DIM, 0);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_v, ly->bs_v, DG_D_MODEL, DG_KV_DIM, e->v_buf, DG_KV_DIM, 0);
 
         /* Q/K RMSNorm + Split-Half RoPE + Store BF16 KV cache */
         for (int t = 0; t < T; t++) {
@@ -1400,9 +2390,12 @@ static int32_t dg_forward_tile(
         }
 
         /* Causal GQA attention (16 Q heads -> 4 KV heads) */
-        #if defined(_OPENMP)
-        #pragma omp parallel for collapse(2) schedule(static)
-        #endif
+#if !defined(__APPLE__)
+        {
+            DgAttnTask at = {e, kl_base, vl_base, pos0, attn_scale};
+            dg_pool_for(&e->pool, T * DG_N_HEADS, dg_attn_worker, &at);
+        }
+#else
         for (int t = 0; t < T; t++) {
             for (int hd = 0; hd < DG_N_HEADS; hd++) {
                 int pos = pos0 + t;
@@ -1434,10 +2427,11 @@ static int32_t dg_forward_tile(
                 }
             }
         }
+#endif
 
         /* O projection + residual */
         for (int t = 0; t < T; t++) dg_quantize_vec(e->att + (size_t)t * DG_D_MODEL, ly->sc_o, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_o, ly->bs_o, DG_D_MODEL, DG_D_MODEL, e->h, DG_D_MODEL, 1);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_o, ly->bs_o, DG_D_MODEL, DG_D_MODEL, e->h, DG_D_MODEL, 1);
 
         /* Pre-FFN RMSNorm */
         for (int t = 0; t < T; t++) {
@@ -1447,10 +2441,10 @@ static int32_t dg_forward_tile(
 
         /* MatFormer SwiGLU FFN: slice first ffn_width (1408 or 2816) rows! */
         for (int t = 0; t < T; t++) dg_quantize_vec(e->xn + (size_t)t * DG_D_MODEL, ly->sc_g, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_g, ly->bs_g, DG_D_MODEL, ffn_width, e->ff_g, DG_D_FF_FULL, 0);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_g, ly->bs_g, DG_D_MODEL, ffn_width, e->ff_g, DG_D_FF_FULL, 0);
 
         for (int t = 0; t < T; t++) dg_quantize_vec(e->xn + (size_t)t * DG_D_MODEL, ly->sc_u, DG_D_MODEL, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_u, ly->bs_u, DG_D_MODEL, ffn_width, e->ff_u, DG_D_FF_FULL, 0);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_u, ly->bs_u, DG_D_MODEL, ffn_width, e->ff_u, DG_D_FF_FULL, 0);
 
         for (int t = 0; t < T; t++) {
             float *g = e->ff_g + (size_t)t * DG_D_FF_FULL;
@@ -1463,15 +2457,16 @@ static int32_t dg_forward_tile(
 
         /* Down projection: lo [0..1407] (+ hi [1408..2815] only if ffn_width == 2816) */
         for (int t = 0; t < T; t++) dg_quantize_vec(e->ff_g + (size_t)t * DG_D_FF_FULL, ly->sc_d, DG_D_FF_HALF, &e->qvecs[t]);
-        dg_matmul_q8(e->qvecs, T, ly->wt_d_lo, ly->bs_d_lo, DG_D_FF_HALF, DG_D_MODEL, e->h, DG_D_MODEL, 1);
+        dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_d_lo, ly->bs_d_lo, DG_D_FF_HALF, DG_D_MODEL, e->h, DG_D_MODEL, 1);
 
         if (ffn_width == DG_D_FF_FULL) {
             for (int t = 0; t < T; t++) {
                 dg_quantize_vec(e->ff_g + (size_t)t * DG_D_FF_FULL + DG_D_FF_HALF,
                                 ly->sc_d + DG_D_FF_HALF, DG_D_FF_HALF, &e->qvecs[t]);
             }
-            dg_matmul_q8(e->qvecs, T, ly->wt_d_hi, ly->bs_d_hi, DG_D_FF_HALF, DG_D_MODEL, e->h, DG_D_MODEL, 1);
+            dg_matmul_q8(DG_MM_POOL_ARG e->qvecs, T, ly->wt_d_hi, ly->bs_d_hi, DG_D_FF_HALF, DG_D_MODEL, e->h, DG_D_MODEL, 1);
         }
+#undef DG_MM_POOL_ARG
     }
 
     if (!want_next_tok) return -1;
@@ -1505,37 +2500,9 @@ static int32_t dg_forward_tile(
         ci_p[c_idx] = bi;
     });
 #else
-    #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static)
-    #endif
-    for (int c = 0; c < 32; c++) {
-        int v0 = c * 1024;
-        float bv = -1e30f;
-        int32_t bi = v0;
-#if defined(__AVX2__)
-        for (int v = v0; v < v0 + 1024; v += 4) {
-            float l4[4];
-            dg_dot_4rows_q8_avx(&qh,
-                m->emb_codes + (size_t)(v + 0) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 0) * (DG_D_MODEL / DG_BLK),
-                m->emb_codes + (size_t)(v + 1) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 1) * (DG_D_MODEL / DG_BLK),
-                m->emb_codes + (size_t)(v + 2) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 2) * (DG_D_MODEL / DG_BLK),
-                m->emb_codes + (size_t)(v + 3) * DG_D_MODEL, m->emb_bsum + (size_t)(v + 3) * (DG_D_MODEL / DG_BLK),
-                DG_D_MODEL, l4);
-            for (int k = 0; k < 4; k++) {
-                float lg = m->emb_scales[v + k] * l4[k];
-                if (lg > bv) { bv = lg; bi = v + k; }
-            }
-        }
-#else
-        for (int v = v0; v < v0 + 1024; v++) {
-            float sc = m->emb_scales[v];
-            float lg = sc * dg_dot_row_q8(&qh, m->emb_codes + (size_t)v * DG_D_MODEL,
-                                          m->emb_bsum + (size_t)v * (DG_D_MODEL / DG_BLK), DG_D_MODEL);
-            if (lg > bv) { bv = lg; bi = v; }
-        }
-#endif
-        c_val[c] = bv;
-        c_id[c]  = bi;
+    {
+        DgArgmaxTask amt = {m, &qh, c_val, c_id};
+        dg_pool_for(&e->pool, 32, dg_argmax_worker, &amt);
     }
 #endif
     for (int c = 0; c < 32; c++) {
@@ -1569,26 +2536,50 @@ static int dg_generate(
     if (max_seq_cap > DG_MAX_SEQ) max_seq_cap = DG_MAX_SEQ;
     if (prompt_len <= 0 || max_seq_cap <= 0 || prompt_len >= max_seq_cap) return 0;
 
+    /* Decide GPU vs CPU once per generation call so KV cache never splits mid-sequence */
+    int seq_end = prompt_len + (max_new_tokens > 0 ? max_new_tokens : 0);
+    if (seq_end > max_seq_cap) seq_end = max_seq_cap;
+    int use_cuda = 0;
+#if defined(DG_ENABLE_CUDA)
+    if (e->cuda_ready && seq_end <= e->cu_max_seq) {
+        int can_slot = (!m->gpu_loaded && e->cu_slot_ready && ffn_width == DG_D_FF_HALF);
+        if (m->gpu_loaded || (can_slot && dg_cuda_ensure_slot_model(e, m))) {
+            use_cuda = 1;
+        }
+    }
+#endif
+
+#if !defined(__APPLE__)
+    if (!use_cuda) dg_pool_begin_pass(&e->pool);
+#endif
     int32_t next_tok = DG_TOK_SEP;
     int pos = 0;
     while (pos < prompt_len) {
         int chunk = prompt_len - pos;
         if (chunk > DG_PREFILL_TILE) chunk = DG_PREFILL_TILE;
         int is_last = (pos + chunk == prompt_len);
-        next_tok = dg_forward_tile(e, m, prompt + pos, chunk, pos, ffn_width, is_last);
-        if (is_last && next_tok < 0) return 0;
+        next_tok = dg_forward_tile(e, m, prompt + pos, chunk, pos, ffn_width, is_last, use_cuda);
+        if (is_last && next_tok < 0) {
+#if !defined(__APPLE__)
+            if (!use_cuda) dg_pool_end_pass(&e->pool);
+#endif
+            return 0;
+        }
         pos += chunk;
     }
     double t1 = dg_now_ms();
 
     int n_out = 0;
     while (n_out < max_new_tokens && pos < max_seq_cap) {
-        if (next_tok < 0 || next_tok == DG_TOK_SEP || next_tok == DG_TOK_PAD) break;
+        if (next_tok < 0 || next_tok >= 32736) break;
         out_toks[n_out++] = next_tok;
         if (n_out >= max_new_tokens || pos + 1 >= max_seq_cap) break;
-        next_tok = dg_forward_tile(e, m, &next_tok, 1, pos, ffn_width, 1);
+        next_tok = dg_forward_tile(e, m, &next_tok, 1, pos, ffn_width, 1, use_cuda);
         pos += 1;
     }
+#if !defined(__APPLE__)
+    if (!use_cuda) dg_pool_end_pass(&e->pool);
+#endif
     double t2 = dg_now_ms();
 
     if (stats) {
@@ -1601,16 +2592,25 @@ static int dg_generate(
     return n_out;
 }
 
-static const char *dg_backend_name(void) {
+static const char *dg_backend_name_ex(const DgEngine *e) {
+#if defined(DG_ENABLE_CUDA)
+    if (e && e->cuda_ready) return "cuda-coax-dp4a-graph";
+#else
+    (void)e;
+#endif
 #if defined(__AVXVNNI__)
-    return "x86_64-avx-vnni-openmp";
+    return "x86_64-avx-vnni-spinpool";
 #elif defined(__AVX2__)
-    return "x86_64-avx2-openmp";
+    return "x86_64-avx2-spinpool";
 #elif defined(__ARM_FEATURE_DOTPROD)
     return "arm64-neon-dotprod-gcd";
 #else
     return "cpu-scalar";
 #endif
+}
+
+static const char *dg_backend_name(void) {
+    return dg_backend_name_ex(NULL);
 }
 
 static double dg_rss_mb(void) {

@@ -1,5 +1,5 @@
 /* Firm reason: 5 (zero-Python C11 HTTP/1.1 server & CLI for psionic-dragoon-serve on port :8095:
-   GET /health, POST /v1/dragoon/compact, POST /v1/dragoon/apply, and --self-test / --bench). */
+   GET /health, POST /v1/dragoon/{compact,apply,eval,tassadar,ui-cmd}, and --self-test). */
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
 #define _DARWIN_C_SOURCE 1
@@ -36,9 +36,10 @@ typedef struct {
     DgModel  apply;
     DgModel  tassadar;
     DgModel  ui_cmd;
+    DgModel  eval;
     DgEngine engine;
     int      default_ffn_width;
-    int      last_model_kind; /* 0=none, 1=compact, 2=apply, 3=tassadar, 4=ui_cmd */
+    int      last_model_kind; /* 0=none, 1=compact, 2=apply, 3=tassadar, 4=ui_cmd, 5=eval */
     int      evict_inactive;
     pthread_mutex_t mu;
 } DgServer;
@@ -48,17 +49,20 @@ static void dg_evict_others_locked(DgServer *srv, int active_kind) {
         srv->last_model_kind = active_kind;
         return;
     }
-    if (srv->last_model_kind == 1 && active_kind != 1 && srv->compact.loaded) {
+    if (srv->last_model_kind == 1 && active_kind != 1 && srv->compact.loaded && !srv->compact.gpu_loaded) {
         dg_model_evict_pages(&srv->compact);
     }
-    if (srv->last_model_kind == 2 && active_kind != 2 && srv->apply.loaded) {
+    if (srv->last_model_kind == 2 && active_kind != 2 && srv->apply.loaded && !srv->apply.gpu_loaded) {
         dg_model_evict_pages(&srv->apply);
     }
-    if (srv->last_model_kind == 3 && active_kind != 3 && srv->tassadar.loaded) {
+    if (srv->last_model_kind == 3 && active_kind != 3 && srv->tassadar.loaded && !srv->tassadar.gpu_loaded) {
         dg_model_evict_pages(&srv->tassadar);
     }
-    if (srv->last_model_kind == 4 && active_kind != 4 && srv->ui_cmd.loaded) {
+    if (srv->last_model_kind == 4 && active_kind != 4 && srv->ui_cmd.loaded && !srv->ui_cmd.gpu_loaded) {
         dg_model_evict_pages(&srv->ui_cmd);
+    }
+    if (srv->last_model_kind == 5 && active_kind != 5 && srv->eval.loaded && !srv->eval.gpu_loaded) {
+        dg_model_evict_pages(&srv->eval);
     }
     srv->last_model_kind = active_kind;
 }
@@ -295,21 +299,24 @@ static void dg_send_http(int fd, int status, const char *status_text, const char
 
 static void dg_handle_health(DgServer *srv, int fd) {
     DgBuf b;
-    dg_buf_init(&b, 1280);
+    dg_buf_init(&b, 1536);
     dg_buf_printf(&b,
         "{\"ok\":true,\"status\":\"ok\",\"service\":\"psionic-dragoon-serve\","
         "\"backend\":\"%s\",\"ffnWidth\":%d,\"rssMb\":%.1f,\"zbpeSha256\":\"%s\","
-        "\"tassadar\":%s,"
+        "\"tassadar\":%s,\"eval\":%s,"
         "\"models\":{\"compact\":{\"loaded\":%s,\"sha256\":\"%s\"},"
         "\"apply\":{\"loaded\":%s,\"sha256\":\"%s\"},"
         "\"tassadar\":{\"loaded\":%s,\"sha256\":\"%s\"},"
-        "\"uiCmd\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
-        dg_backend_name(), srv->default_ffn_width, dg_rss_mb(), srv->bpe.sha256_hex,
+        "\"uiCmd\":{\"loaded\":%s,\"sha256\":\"%s\"},"
+        "\"eval\":{\"loaded\":%s,\"sha256\":\"%s\"}}}",
+        dg_backend_name_ex(&srv->engine), srv->default_ffn_width, dg_rss_mb(), srv->bpe.sha256_hex,
         srv->tassadar.loaded ? "true" : "false",
+        srv->eval.loaded ? "true" : "false",
         srv->compact.loaded ? "true" : "false", srv->compact.sha256_hex,
         srv->apply.loaded ? "true" : "false", srv->apply.sha256_hex,
         srv->tassadar.loaded ? "true" : "false", srv->tassadar.sha256_hex,
-        srv->ui_cmd.loaded ? "true" : "false", srv->ui_cmd.sha256_hex);
+        srv->ui_cmd.loaded ? "true" : "false", srv->ui_cmd.sha256_hex,
+        srv->eval.loaded ? "true" : "false", srv->eval.sha256_hex);
     dg_send_http(fd, 200, "OK", b.data, b.len);
     free(b.data);
 }
@@ -346,16 +353,16 @@ static void dg_handle_compact(DgServer *srv, int fd, const char *body, size_t bl
 
     double t_start = dg_now_ms();
     int raw_toks = 0;
-    char *window = dg_condense_log_window(&srv->bpe, raw, raw_len, 460, &raw_toks);
+    char *window = dg_condense_log_window(&srv->bpe, raw, raw_len, 960, &raw_toks);
 
-    int32_t prompt[640];
+    int32_t prompt[DG_MAX_SEQ];
     int n = 0;
     prompt[n++] = DG_TOK_GOAL;
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr), "COMPACT | %.180s\n", (goal && goal[0]) ? goal : "command");
-    n += dg_bpe_encode(&srv->bpe, hdr, (size_t)hl, prompt + n, 48);
+    n += dg_bpe_encode(&srv->bpe, hdr, (size_t)hl, prompt + n, 64);
     prompt[n++] = DG_TOK_TOOL_OUT;
-    if (window) n += dg_bpe_encode(&srv->bpe, window, strlen(window), prompt + n, 460);
+    if (window) n += dg_bpe_encode(&srv->bpe, window, strlen(window), prompt + n, 960);
     prompt[n++] = DG_TOK_SEP;
 
     int32_t out_toks[256];
@@ -364,7 +371,7 @@ static void dg_handle_compact(DgServer *srv, int fd, const char *body, size_t bl
 
     pthread_mutex_lock(&srv->mu);
     dg_evict_others_locked(srv, 1);
-    int n_out = dg_generate(&srv->engine, &srv->compact, prompt, n, max_tokens, 640, (int)ffn_w, out_toks, &st);
+    int n_out = dg_generate(&srv->engine, &srv->compact, prompt, n, max_tokens, DG_MAX_SEQ, (int)ffn_w, out_toks, &st);
     pthread_mutex_unlock(&srv->mu);
 
     size_t dcap = (size_t)n_out * 64 + 64;
@@ -398,8 +405,8 @@ static void dg_handle_apply(DgServer *srv, int fd, const char *body, size_t blen
     size_t orig_len = 0, sk_len = 0, lang_len = 0, goal_len = 0;
     char *orig = dg_json_get_string(body, blen, "originalFile", &orig_len);
     char *sk   = dg_json_get_string(body, blen, "editSketch", &sk_len);
-    char *lang = dg_json_get_string(body, blen, "language", &lang_len);
-    if (!lang) lang = dg_json_get_string(body, blen, "file", &lang_len);
+    char *lang = dg_json_get_string(body, blen, "file", &lang_len);
+    if (!lang) lang = dg_json_get_string(body, blen, "language", &lang_len);
     char *goal = dg_json_get_string(body, blen, "goal", &goal_len);
     if (!orig || !sk) {
         free(orig); free(sk); free(lang); free(goal);
@@ -416,9 +423,9 @@ static void dg_handle_apply(DgServer *srv, int fd, const char *body, size_t blen
         dg_send_http(fd, 400, "Bad Request", err, strlen(err));
         return;
     }
-    int max_tokens = dg_json_get_int(body, blen, "maxTokens", 512);
+    int max_tokens = dg_json_get_int(body, blen, "maxTokens", 640);
     if (max_tokens < 16) max_tokens = 16;
-    if (max_tokens > 640) max_tokens = 640;
+    if (max_tokens > 1280) max_tokens = 1280;
 
     double t_start = dg_now_ms();
     char *merged = NULL;
@@ -690,6 +697,97 @@ static void dg_handle_ui_cmd(DgServer *srv, int fd, const char *body, size_t ble
     free(out.data); free(dec); free(raw_prompt); free(goal_txt); free(surface); free(utterance); free(scene_txt);
 }
 
+static void dg_handle_eval(DgServer *srv, int fd, const char *body, size_t blen) {
+    if (!srv->eval.loaded) {
+        const char *err = "{\"error\":\"eval_model_not_loaded\"}";
+        dg_send_http(fd, 503, "Service Unavailable", err, strlen(err));
+        return;
+    }
+    size_t tf_len = 0, sum_len = 0, diff_len = 0, raw_len = 0;
+    char *test_file = dg_json_get_string(body, blen, "testFile", &tf_len);
+    if (!test_file) test_file = dg_json_get_string(body, blen, "file", &tf_len);
+    char *bug_sum = dg_json_get_string(body, blen, "bugSummary", &sum_len);
+    if (!bug_sum) bug_sum = dg_json_get_string(body, blen, "goal", &sum_len);
+    if (!bug_sum) bug_sum = dg_json_get_string(body, blen, "summary", &sum_len);
+    char *bug_diff = dg_json_get_string(body, blen, "bugFixDiff", &diff_len);
+    if (!bug_diff) bug_diff = dg_json_get_string(body, blen, "diff", &diff_len);
+    if (!bug_diff) bug_diff = dg_json_get_string(body, blen, "patch", &diff_len);
+    char *raw_prompt = dg_json_get_string(body, blen, "rawPrompt", &raw_len);
+
+    if ((!raw_prompt || raw_len == 0) && (!bug_diff || diff_len == 0)) {
+        free(test_file); free(bug_sum); free(bug_diff); free(raw_prompt);
+        const char *err = "{\"error\":\"missing_bugFixDiff\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+
+    int req_w = dg_json_get_int(body, blen, "ffnWidth", 0);
+    if (req_w == 0) req_w = dg_json_get_int(body, blen, "width", 0);
+    int64_t ffn_w = dq8_admit_ffn_width(req_w, srv->default_ffn_width);
+    if (ffn_w < 0) {
+        free(test_file); free(bug_sum); free(bug_diff); free(raw_prompt);
+        const char *err = "{\"error\":\"invalid_ffnWidth\"}";
+        dg_send_http(fd, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+    int max_tokens = dg_json_get_int(body, blen, "maxTokens", 512);
+    if (max_tokens < 16) max_tokens = 16;
+    if (max_tokens > 1024) max_tokens = 1024;
+
+    double t_start = dg_now_ms();
+    int32_t prompt_ids[DG_MAX_SEQ];
+    int n_in = 0;
+    if (raw_prompt && raw_len > 0) {
+        n_in = dg_bpe_encode(&srv->bpe, raw_prompt, raw_len, prompt_ids, 1400);
+    } else {
+        prompt_ids[n_in++] = DG_TOK_GOAL;
+        char hdr[1024];
+        const char *tf = (test_file && tf_len > 0) ? test_file : "tests/regression.test.ts";
+        const char *bs = (bug_sum && sum_len > 0) ? bug_sum : "regression test for bug fix";
+        int hl = snprintf(hdr, sizeof(hdr), "EVAL | %.240s | %.680s\n", tf, bs);
+        if (hl > (int)sizeof(hdr) - 1) hl = (int)sizeof(hdr) - 1;
+        n_in += dg_bpe_encode(&srv->bpe, hdr, (size_t)(hl > 0 ? hl : 0), prompt_ids + n_in, 256);
+        prompt_ids[n_in++] = DG_TOK_DIFF;
+        n_in += dg_bpe_encode(&srv->bpe, bug_diff, diff_len, prompt_ids + n_in, 1300);
+        prompt_ids[n_in++] = DG_TOK_SEP;
+    }
+
+    int32_t out_toks[1024];
+    DgGenStats st;
+    memset(&st, 0, sizeof(st));
+
+    pthread_mutex_lock(&srv->mu);
+    dg_evict_others_locked(srv, 5);
+    int n_out = dg_generate(
+        &srv->engine, &srv->eval, prompt_ids, n_in, max_tokens, DG_MAX_SEQ, (int)ffn_w, out_toks, &st);
+    pthread_mutex_unlock(&srv->mu);
+
+    size_t dcap = (size_t)n_out * 64 + 128;
+    char *dec = (char *)malloc(dcap);
+    size_t dlen = dec ? dg_bpe_decode(&srv->bpe, out_toks, n_out, dec, dcap) : 0;
+    if (dec) dec[dlen] = '\0';
+
+    double total_ms = dg_now_ms() - t_start;
+    double tps = (st.decode_ms > 0.01 && n_out > 1) ? ((double)(n_out - 1) * 1000.0 / st.decode_ms) : 0.0;
+
+    DgBuf out;
+    dg_buf_init(&out, dlen * 2 + 512);
+    dg_buf_append(&out, "{\"ok\":true,\"testDiff\":", 22);
+    dg_buf_json_str(&out, dec ? dec : "", dlen);
+    dg_buf_append(&out, ",\"output\":", 10);
+    dg_buf_json_str(&out, dec ? dec : "", dlen);
+    dg_buf_append(&out, ",\"testFile\":", 12);
+    dg_buf_json_str(&out, (test_file && tf_len > 0) ? test_file : "tests/regression.test.ts",
+                    (test_file && tf_len > 0) ? tf_len : strlen("tests/regression.test.ts"));
+    dg_buf_printf(&out,
+        ",\"width\":%d,\"ffnWidth\":%d,\"inputTokens\":%d,\"outputTokens\":%d,"
+        "\"prefillMs\":%.2f,\"decodeMs\":%.2f,\"latencyMs\":%.2f,\"tokPerSec\":%.1f}",
+        (int)ffn_w, (int)ffn_w, n_in, n_out, st.prefill_ms, st.decode_ms, total_ms, tps);
+
+    dg_send_http(fd, 200, "OK", out.data, out.len);
+    free(out.data); free(dec); free(test_file); free(bug_sum); free(bug_diff); free(raw_prompt);
+}
+
 static void dg_handle_conn(DgServer *srv, int cfd) {
     struct timeval tv = {30, 0};
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -751,6 +849,8 @@ static void dg_handle_conn(DgServer *srv, int cfd) {
         dg_handle_tassadar(srv, cfd, body, blen);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/dragoon/ui-cmd") == 0) {
         dg_handle_ui_cmd(srv, cfd, body, blen);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/dragoon/eval") == 0) {
+        dg_handle_eval(srv, cfd, body, blen);
     } else {
         const char *err = "{\"error\":\"not_found\"}";
         dg_send_http(cfd, 404, "Not Found", err, strlen(err));
@@ -874,7 +974,42 @@ static int dg_run_self_test(DgServer *srv) {
             return 1;
         }
     }
-    fprintf(stderr, "[self-test] ALL CHECKS PASSED (backend=%s)\n", dg_backend_name());
+    if (srv->eval.loaded) {
+        int32_t ep[512], eo[256];
+        int epn = 0;
+        ep[epn++] = DG_TOK_GOAL;
+        const char *ehd = "EVAL | packages/agent/tests/clamp.test.ts | fix(clamp): bound NaN to min\n";
+        epn += dg_bpe_encode(&srv->bpe, ehd, strlen(ehd), ep + epn, 64);
+        ep[epn++] = DG_TOK_DIFF;
+        const char *edf = "--- a/packages/agent/src/clamp.ts\n+++ b/packages/agent/src/clamp.ts\n@@ -1,3 +1,4 @@\n export function clamp(x: number, lo: number, hi: number): number {\n+  if (Number.isNaN(x)) return lo;\n   return Math.min(hi, Math.max(lo, x));\n }\n";
+        epn += dg_bpe_encode(&srv->bpe, edf, strlen(edf), ep + epn, 256);
+        ep[epn++] = DG_TOK_SEP;
+        DgGenStats st = {0};
+        int eno = dg_generate(&srv->engine, &srv->eval, ep, epn, 160, DG_MAX_SEQ, DG_D_FF_HALF, eo, &st);
+        char eout[4096];
+        size_t elen = dg_bpe_decode(&srv->bpe, eo, eno, eout, sizeof(eout));
+        eout[elen] = '\0';
+        double tps = (st.decode_ms > 0.01 && eno > 1) ? ((double)(eno - 1) * 1000.0 / st.decode_ms) : 0.0;
+        fprintf(stderr, "[self-test] eval width=%d in=%d out=%d prefill=%.1fms decode=%.1fms (%.1f tok/s) rss=%.1fMB\n  -> %.160s\n",
+                DG_D_FF_HALF, epn, eno, st.prefill_ms, st.decode_ms, tps, dg_rss_mb(), eout);
+        if (eno < 4) {
+            fprintf(stderr, "[self-test] FAIL: eval generated too few tokens (%d)\n", eno);
+            return 1;
+        }
+    }
+    fprintf(stderr, "[self-test] ALL CHECKS PASSED (backend=%s)\n", dg_backend_name_ex(&srv->engine));
+    return 0;
+}
+
+static int dg_host_has_ample_ram(void) {
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        uint64_t bytes = (uint64_t)pages * (uint64_t)psize;
+        return bytes >= (24ULL << 30) ? 1 : 0;
+    }
+#endif
     return 0;
 }
 
@@ -883,26 +1018,32 @@ int main(int argc, char **argv) {
     const char *apply_path    = NULL;
     const char *tassadar_path = NULL;
     const char *ui_cmd_path   = NULL;
+    const char *eval_path     = NULL;
     const char *zbpe_path     = NULL;
     const char *host          = "127.0.0.1";
+    const char *backend_pref  = getenv("PSIONIC_DRAGOON_BACKEND");
     int port                  = 8095;
     int ffn_width             = DG_D_FF_HALF;
     int threads               = 0;
     int self_test             = 0;
-    int evict_inactive        = 1;
+    int evict_inactive        = dg_host_has_ample_ram() ? 0 : 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--compact-model") == 0 && i + 1 < argc) compact_path = argv[++i];
         else if (strcmp(argv[i], "--apply-model") == 0 && i + 1 < argc) apply_path = argv[++i];
         else if (strcmp(argv[i], "--tassadar-model") == 0 && i + 1 < argc) tassadar_path = argv[++i];
         else if (strcmp(argv[i], "--ui-cmd-model") == 0 && i + 1 < argc) ui_cmd_path = argv[++i];
+        else if (strcmp(argv[i], "--eval-model") == 0 && i + 1 < argc) eval_path = argv[++i];
         else if (strcmp(argv[i], "--zbpe") == 0 && i + 1 < argc) zbpe_path = argv[++i];
         else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ffn-width") == 0 && i + 1 < argc) ffn_width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend_pref = argv[++i];
+        else if (strcmp(argv[i], "--no-cuda") == 0) backend_pref = "cpu";
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
         else if (strcmp(argv[i], "--keep-both-resident") == 0) evict_inactive = 0;
+        else if (strcmp(argv[i], "--evict-inactive") == 0) evict_inactive = 1;
     }
 
     if (dq8_admit_ffn_width(ffn_width, DG_D_FF_HALF) < 0) {
@@ -911,27 +1052,39 @@ int main(int argc, char **argv) {
     }
 
 #if defined(_OPENMP)
-    if (threads > 0) omp_set_num_threads(threads);
+    if (threads > 0) {
+        omp_set_num_threads(threads);
+    } else if (!getenv("OMP_NUM_THREADS") && omp_get_max_threads() > 12) {
+        omp_set_num_threads(12);
+    }
 #else
     (void)threads;
 #endif
 
     const char *home = getenv("HOME");
-    char def_zbpe[512], def_compact[512], def_apply[512], def_tassadar[512];
+    char def_zbpe[512], def_compact[512], def_apply[512], def_tassadar[512], def_eval[512];
     if (!zbpe_path && home) {
         snprintf(def_zbpe, sizeof(def_zbpe), "%s/.openagents/models/zealot-gate-96m-q8-v1/zealot-bpe-32k.zbpe", home);
         zbpe_path = def_zbpe;
     }
-    if (!compact_path && !apply_path && !tassadar_path && home) {
-        snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-300m/oa.dragoon.compact-300m.v4.q8.dq8", home);
+    if (!compact_path && !apply_path && !tassadar_path && !ui_cmd_path && !eval_path && home) {
+        snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-compact-300m-v6.2-2048ctx/oa.dragoon.compact-300m.v6.2-2048ctx.q8.dq8", home);
+        if (access(def_compact, R_OK) != 0) {
+            snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-300m/oa.dragoon.compact-300m.v4.q8.dq8", home);
+        }
         if (access(def_compact, R_OK) != 0) {
             snprintf(def_compact, sizeof(def_compact), "%s/.openagents/models/dragoon-compact-300m-q8-v4/oa.dragoon.compact-300m.v4.q8.dq8", home);
         }
-        snprintf(def_apply, sizeof(def_apply), "%s/.openagents/models/dragoon-apply-300m-q8-v2/oa.dragoon.apply-300m.v2.q8.dq8", home);
+        snprintf(def_apply, sizeof(def_apply), "%s/.openagents/models/dragoon-apply-300m-v4.3-2048ctx/oa.dragoon.apply-300m.v4.3-2048ctx.q8.dq8", home);
+        if (access(def_apply, R_OK) != 0) {
+            snprintf(def_apply, sizeof(def_apply), "%s/.openagents/models/dragoon-apply-300m-q8-v2/oa.dragoon.apply-300m.v2.q8.dq8", home);
+        }
         snprintf(def_tassadar, sizeof(def_tassadar), "%s/.openagents/models/dragoon-300m/oa.dragoon.tassadar-300m.v4.q8.dq8", home);
+        snprintf(def_eval, sizeof(def_eval), "%s/.openagents/models/dragoon-eval-300m-v2-2048ctx/oa.dragoon.eval-300m.v2-2048ctx.q8.dq8", home);
         if (access(def_compact, R_OK) == 0) compact_path = def_compact;
         if (access(def_apply, R_OK) == 0) apply_path = def_apply;
         if (access(def_tassadar, R_OK) == 0) tassadar_path = def_tassadar;
+        if (access(def_eval, R_OK) == 0) eval_path = def_eval;
     }
 
     DgServer *srv = (DgServer *)calloc(1, sizeof(DgServer));
@@ -944,31 +1097,85 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[dragoon] failed to load zbpe: %s\n", zbpe_path ? zbpe_path : "(null)");
         return 1;
     }
-    if (dg_engine_init(&srv->engine) != 0) {
+    if (dg_engine_init(&srv->engine, threads) != 0) {
         fprintf(stderr, "[dragoon] failed to init engine scratch\n");
         return 1;
     }
+#if defined(DG_ENABLE_CUDA)
+    {
+        int want_cuda = 1;
+        if (backend_pref && (strcmp(backend_pref, "cpu") == 0 || strcmp(backend_pref, "0") == 0)) {
+            want_cuda = 0;
+        }
+        dg_engine_init_cuda(&srv->engine, want_cuda);
+    }
+#else
+    (void)backend_pref;
+#endif
     if (compact_path && compact_path[0]) {
         if (dg_model_load(&srv->compact, compact_path) != 0) return 1;
-        fprintf(stderr, "[dragoon] loaded compact sha=%.16s (%s)\n", srv->compact.sha256_hex, compact_path);
+#if defined(DG_ENABLE_CUDA)
+        dg_model_upload_cuda(&srv->compact, &srv->engine);
+#endif
+        fprintf(stderr, "[dragoon] loaded compact sha=%.16s gpu=%d (%s)\n",
+                srv->compact.sha256_hex, srv->compact.gpu_loaded, compact_path);
     }
     if (apply_path && apply_path[0]) {
         if (dg_model_load(&srv->apply, apply_path) != 0) return 1;
-        fprintf(stderr, "[dragoon] loaded apply   sha=%.16s (%s)\n", srv->apply.sha256_hex, apply_path);
+#if defined(DG_ENABLE_CUDA)
+        dg_model_upload_cuda(&srv->apply, &srv->engine);
+#endif
+        fprintf(stderr, "[dragoon] loaded apply   sha=%.16s gpu=%d (%s)\n",
+                srv->apply.sha256_hex, srv->apply.gpu_loaded, apply_path);
     }
     if (tassadar_path && tassadar_path[0]) {
         if (dg_model_load(&srv->tassadar, tassadar_path) != 0) return 1;
-        fprintf(stderr, "[dragoon] loaded tassadar sha=%.16s (%s)\n", srv->tassadar.sha256_hex, tassadar_path);
+#if defined(DG_ENABLE_CUDA)
+        dg_model_upload_cuda(&srv->tassadar, &srv->engine);
+#endif
+        fprintf(stderr, "[dragoon] loaded tassadar sha=%.16s gpu=%d (%s)\n",
+                srv->tassadar.sha256_hex, srv->tassadar.gpu_loaded, tassadar_path);
     }
     if (ui_cmd_path && ui_cmd_path[0]) {
         if (dg_model_load(&srv->ui_cmd, ui_cmd_path) != 0) return 1;
-        fprintf(stderr, "[dragoon] loaded ui_cmd   sha=%.16s (%s)\n", srv->ui_cmd.sha256_hex, ui_cmd_path);
+#if defined(DG_ENABLE_CUDA)
+        dg_model_upload_cuda(&srv->ui_cmd, &srv->engine);
+#endif
+        fprintf(stderr, "[dragoon] loaded ui_cmd   sha=%.16s gpu=%d (%s)\n",
+                srv->ui_cmd.sha256_hex, srv->ui_cmd.gpu_loaded, ui_cmd_path);
+    }
+    if (eval_path && eval_path[0]) {
+        if (dg_model_load(&srv->eval, eval_path) != 0) return 1;
+#if defined(DG_ENABLE_CUDA)
+        dg_model_upload_cuda(&srv->eval, &srv->engine);
+#endif
+        fprintf(stderr, "[dragoon] loaded eval     sha=%.16s gpu=%d (%s)\n",
+                srv->eval.sha256_hex, srv->eval.gpu_loaded, eval_path);
     }
     if (srv->evict_inactive) {
-        if (srv->apply.loaded) dg_model_evict_pages(&srv->apply);
-        if (srv->tassadar.loaded) dg_model_evict_pages(&srv->tassadar);
-        if (srv->ui_cmd.loaded) dg_model_evict_pages(&srv->ui_cmd);
+        if (srv->apply.loaded && !srv->apply.gpu_loaded) dg_model_evict_pages(&srv->apply);
+        if (srv->tassadar.loaded && !srv->tassadar.gpu_loaded) dg_model_evict_pages(&srv->tassadar);
+        if (srv->ui_cmd.loaded && !srv->ui_cmd.gpu_loaded) dg_model_evict_pages(&srv->ui_cmd);
+        if (srv->eval.loaded && !srv->eval.gpu_loaded) dg_model_evict_pages(&srv->eval);
     }
+
+#if defined(DG_ENABLE_CUDA)
+    if (srv->engine.cuda_ready) {
+        DgModel *warm_models[5] = { &srv->compact, &srv->apply, &srv->tassadar, &srv->ui_cmd, &srv->eval };
+        int32_t w_in[2] = { 100, 101 };
+        int32_t w_out[4];
+        int warm_widths[2] = { 1408, 2816 };
+        for (int wi = 0; wi < 5; wi++) {
+            if (warm_models[wi]->loaded && warm_models[wi]->gpu_loaded) {
+                for (int wj = 0; wj < 2; wj++) {
+                    DgGenStats wst;
+                    memset(&wst, 0, sizeof(wst));
+                    dg_generate(&srv->engine, warm_models[wi], w_in, 2, 2, 64, warm_widths[wj], w_out, &wst);
+                }
+            }
+        }
+    }
+#endif
 
     if (self_test) {
         int rc = dg_run_self_test(srv);
@@ -976,6 +1183,7 @@ int main(int argc, char **argv) {
         dg_model_free(&srv->apply);
         dg_model_free(&srv->tassadar);
         dg_model_free(&srv->ui_cmd);
+        dg_model_free(&srv->eval);
         dg_engine_free(&srv->engine);
         dg_bpe_free(&srv->bpe);
         free(srv);
@@ -1004,7 +1212,7 @@ int main(int argc, char **argv) {
     if (listen(lfd, 32) != 0) { perror("listen"); close(lfd); return 1; }
 
     fprintf(stderr, "[dragoon] listening on http://%s:%d (backend=%s, ffnWidth=%d, rss=%.1fMB)\n",
-            host, port, dg_backend_name(), ffn_width, dg_rss_mb());
+            host, port, dg_backend_name_ex(&srv->engine), ffn_width, dg_rss_mb());
 
     while (!g_stop) {
         int cfd = accept(lfd, NULL, NULL);
@@ -1021,6 +1229,8 @@ int main(int argc, char **argv) {
     dg_model_free(&srv->compact);
     dg_model_free(&srv->apply);
     dg_model_free(&srv->tassadar);
+    dg_model_free(&srv->ui_cmd);
+    dg_model_free(&srv->eval);
     dg_engine_free(&srv->engine);
     dg_bpe_free(&srv->bpe);
     free(srv);
