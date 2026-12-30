@@ -61,10 +61,11 @@ void zg_metal_set_loop_alpha(ZgMetalEngine *eng, float alpha_loop);
    returning final RMSNorm'd hidden states `out_xn[n_tokens, 768]` in a single Metal 4 command buffer. */
 typedef struct {
     int          layer;  /* 0..15 */
-    int          is_o;   /* 0=Q LoRA, 1=O LoRA */
+    int          is_o;   /* 0=QKV LoRA (d_out=1024 or 768), 1=O LoRA (d_out=768) */
     int          rank;   /* <= 32 */
+    int          d_out;  /* 1024 for w_qkv (768 Q + 128 K + 128 V), 768 for w_o */
     const float *a_mat;  /* [rank, 768] */
-    const float *b_mat;  /* [768, rank] */
+    const float *b_mat;  /* [d_out, rank] */
 } ZgMetalLoraSlice;
 
 int zg_metal_has_base_trunk(const ZgMetalEngine *eng);

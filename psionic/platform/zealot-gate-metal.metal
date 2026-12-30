@@ -1772,11 +1772,13 @@ kernel void zg_final_norm_heads26(
 }
 
 // 9A. Surgical Rank-R ZCT1 Cartridge LoRA Delta: out_delta[t, d] (+)= ((dequant(x_i8[t]) @ A^T) @ B^T)[d]
-// 192 threads/TG (6 warps, 1 TG per token) => 0 DRAM round-trips for intermediate u[R].
+// Dispatched with 256 threads/TG (8 warps) for w_qkv (out_stride=1024) or 192 threads/TG (6 warps) for w_o (out_stride=768).
 struct ZgLoraParams {
     uint T;
     uint rank;
     uint accumulate;
+    uint d_out;
+    uint out_stride;
     uint _pad;
 };
 
@@ -1784,22 +1786,26 @@ kernel void zg_lora_delta_i8_f32(
     device const int8_t *x_i8      [[buffer(0)]],
     device const float  *x_sc      [[buffer(1)]],
     device const float  *a_mat     [[buffer(2)]], // [R, 768]
-    device const float  *b_mat     [[buffer(3)]], // [768, R]
-    device float        *out_delta [[buffer(4)]], // [T, 768]
+    device const float  *b_mat     [[buffer(3)]], // [d_out, R]
+    device float        *out_delta [[buffer(4)]], // [T, out_stride]
     constant ZgLoraParams &p       [[buffer(5)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_position_in_threadgroup]]
+    uint tid                       [[thread_position_in_threadgroup]],
+    uint tg_size                   [[threads_per_threadgroup]]
 ) {
     if (tg_id >= p.T) return;
     threadgroup float4 s_x[192];
     threadgroup float  s_u[32];
-    ulong base = (ulong)tg_id * 768u;
+    ulong base_in = (ulong)tg_id * 768u;
     float sc = x_sc[tg_id];
-    s_x[tid] = float4(((device const char4 *)(x_i8 + base))[tid]) * sc;
+    if (tid < 192u) {
+        s_x[tid] = float4(((device const char4 *)(x_i8 + base_in))[tid]) * sc;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint wid = tid >> 5, lid = tid & 31u;
-    for (uint r = wid; r < p.rank; r += 6u) {
+    uint n_warps = tg_size >> 5;
+    for (uint r = wid; r < p.rank; r += n_warps) {
         device const float4 *a4 = (device const float4 *)(a_mat + (ulong)r * 768u);
         float acc = 0.0f;
         for (uint i = lid; i < 192u; i += 32u) acc += dot(s_x[i], a4[i]);
@@ -1809,20 +1815,23 @@ kernel void zg_lora_delta_i8_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint d0 = tid * 4u;
+    if (d0 >= p.out_stride) return;
     float4 o = float4(0.0f);
-    for (uint r = 0u; r < p.rank; r++) {
-        float ur = s_u[r];
-        o.x += ur * b_mat[(ulong)(d0 + 0u) * p.rank + r];
-        o.y += ur * b_mat[(ulong)(d0 + 1u) * p.rank + r];
-        o.z += ur * b_mat[(ulong)(d0 + 2u) * p.rank + r];
-        o.w += ur * b_mat[(ulong)(d0 + 3u) * p.rank + r];
+    if (d0 + 3u < p.d_out) {
+        for (uint r = 0u; r < p.rank; r++) {
+            float ur = s_u[r];
+            o.x += ur * b_mat[(ulong)(d0 + 0u) * p.rank + r];
+            o.y += ur * b_mat[(ulong)(d0 + 1u) * p.rank + r];
+            o.z += ur * b_mat[(ulong)(d0 + 2u) * p.rank + r];
+            o.w += ur * b_mat[(ulong)(d0 + 3u) * p.rank + r];
+        }
     }
-    device float4 *dst = (device float4 *)(out_delta + base);
+    device float4 *dst = (device float4 *)(out_delta + (ulong)tg_id * p.out_stride);
     if (p.accumulate != 0u) dst[tid] += o;
     else dst[tid] = o;
 }
 
-// 9B. QKV RMSNorm + 1D RoPE + x0 V-skip + Sigmoid gate12 with additive Q-LoRA delta [T, 768].
+// 9B. QKV RMSNorm + 1D RoPE + x0 V-skip + Sigmoid gate12 with full additive QKV-LoRA delta [T, 1024].
 kernel void zg_qkv_rmsnorm_rope_lora(
     device const int32_t *QKVG_i32 [[buffer(0)]],
     device const float   *X_sc     [[buffer(1)]],
@@ -1837,7 +1846,7 @@ kernel void zg_qkv_rmsnorm_rope_lora(
     device half          *V_out    [[buffer(10)]],
     device half          *gate_sig [[buffer(11)]],
     constant ZgQkvRopeParams &p    [[buffer(12)]],
-    device const float   *q_lora   [[buffer(13)]], // [T, 768]
+    device const float   *q_lora   [[buffer(13)]], // [T, 1024]: Q [0..767], K [768..895], V [896..1023]
     uint2 gid                      [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]]
 ) {
@@ -1873,11 +1882,9 @@ kernel void zg_qkv_rmsnorm_rope_lora(
     uint col = hh * 64u + c0;
     float v0 = float(QKVG_i32[row_in + col])      * (xs * W_sc[col]);
     float v1 = float(QKVG_i32[row_in + col + 1u]) * (xs * W_sc[col + 1u]);
-    if (hh < 12u) {
-        ulong ql = (ulong)t * 768u + col;
-        v0 += q_lora[ql];
-        v1 += q_lora[ql + 1u];
-    }
+    ulong ql = (ulong)t * 1024u + col;
+    v0 += q_lora[ql];
+    v1 += q_lora[ql + 1u];
 
     if (hh >= 14u) {
         uint vh = hh - 14u;

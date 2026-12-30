@@ -15,7 +15,7 @@ typedef struct { uint32_t T_pad, N, K, K_stride; } ZgGemmParams;
 typedef struct { uint32_t T, T_pad; float eps, x0_alpha, q_attn_scale; } ZgQkvRopeParams;
 typedef struct { uint32_t T, T_pad, state_len, window, is_global; } ZgAttnParams;
 typedef struct { uint32_t T, T_pad, ffn_dim; } ZgSwigluParams;
-typedef struct { uint32_t T, rank, accumulate, _pad; } ZgLoraParams;
+typedef struct { uint32_t T, rank, accumulate, d_out, out_stride, _pad; } ZgLoraParams;
 
 typedef struct {
     id<MTLBuffer> rms_a, rms_f, rms_q, rms_k;
@@ -86,7 +86,7 @@ struct ZgMetalEngine {
     ZgLayerBufs base_layers[16];
 
     /* Cached ZCT1 LoRA weight arena (zero-copy steady-state Metal 4 cartridge calls!) */
-    const void *cached_lora_key;
+    uint64_t cached_lora_hash;
     int cached_lora_nslices;
     size_t cached_lora_cap;
     id<MTLBuffer> b_lora_arena;
@@ -95,6 +95,7 @@ struct ZgMetalEngine {
     int cached_layer[512];
     int cached_is_o[512];
     int cached_rank[512];
+    int cached_d_out[512];
 
     int cap_tpad;
     id<MTLBuffer> b_tok, b_doc, b_cnd, b_pos;
@@ -343,7 +344,7 @@ static int zg_ensure_scratch(ZgMetalEngine *eng, int T_pad) {
     eng->b_v_h        = zg_buf_priv_alloc(d, (size_t)(2 * cap + 128) * 64 * sizeof(uint16_t));
     eng->b_ogated_h   = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(uint16_t));
         eng->b_norm_f32   = zg_buf_shared_alloc(d, (size_t)cap * 768 * sizeof(float));
-        eng->b_lora_delta = zg_buf_priv_alloc(d, (size_t)cap * 768 * sizeof(float));
+        eng->b_lora_delta = zg_buf_priv_alloc(d, (size_t)cap * 1024ULL * sizeof(float));
         eng->b_logits     = zg_buf_shared_alloc(d, (size_t)cap * 26 * sizeof(float));
     eng->cap_tpad = cap;
     return 0;
@@ -936,11 +937,29 @@ int zg_metal_forward_cartridge_xn(
 
     @autoreleasepool {
         /* Upload LoRA weights once into shared/cached arena when cartridge selection changes */
-        const void *key = (n_slices > 0 && slices) ? (const void *)slices[0].a_mat : NULL;
-        if (key != eng->cached_lora_key || n_slices != eng->cached_lora_nslices) {
+        uint64_t lora_hash = 14695981039346656037ULL;
+        for (int i = 0; i < n_slices; i++) {
+            int d_out = slices[i].d_out > 0 ? slices[i].d_out : (slices[i].is_o ? 768 : 1024);
+            uint64_t h0 = (uint64_t)(uintptr_t)slices[i].a_mat;
+            uint64_t h1 = (uint64_t)(uintptr_t)slices[i].b_mat;
+            uint64_t h2 = ((uint64_t)(uint32_t)slices[i].layer << 32)
+                        | ((uint64_t)(uint32_t)slices[i].is_o << 24)
+                        | ((uint64_t)(uint32_t)slices[i].rank << 16)
+                        | (uint64_t)(uint32_t)d_out;
+            lora_hash = (lora_hash ^ h0) * 1099511628211ULL;
+            lora_hash = (lora_hash ^ h1) * 1099511628211ULL;
+            lora_hash = (lora_hash ^ h2) * 1099511628211ULL;
+        }
+        if (lora_hash != eng->cached_lora_hash || n_slices != eng->cached_lora_nslices || !eng->b_lora_arena) {
             size_t total_bytes = 0;
             for (int i = 0; i < n_slices; i++) {
-                total_bytes += (size_t)slices[i].rank * 768ULL * sizeof(float) * 2ULL;
+                int d_out = slices[i].d_out > 0 ? slices[i].d_out : (slices[i].is_o ? 768 : 1024);
+                int max_out = slices[i].is_o ? 768 : 1024;
+                if (slices[i].rank <= 0 || slices[i].rank > 32 || d_out <= 0 || d_out > max_out || (d_out & 3) != 0) {
+                    zg_set_err(err, errcap, "invalid Metal LoRA slice dimensions");
+                    return -1;
+                }
+                total_bytes += (size_t)slices[i].rank * (768ULL + (size_t)d_out) * sizeof(float);
             }
             if (total_bytes < 64) total_bytes = 64;
             if (total_bytes > eng->cached_lora_cap || !eng->b_lora_arena) {
@@ -955,18 +974,21 @@ int zg_metal_forward_cartridge_xn(
             uint8_t *dst = (uint8_t *)[eng->b_lora_arena contents];
             size_t off = 0;
             for (int i = 0; i < n_slices; i++) {
-                size_t nb = (size_t)slices[i].rank * 768ULL * sizeof(float);
+                int d_out = slices[i].d_out > 0 ? slices[i].d_out : (slices[i].is_o ? 768 : 1024);
+                size_t na = (size_t)slices[i].rank * 768ULL * sizeof(float);
+                size_t nb = (size_t)slices[i].rank * (size_t)d_out * sizeof(float);
                 eng->cached_a_off[i] = off;
-                memcpy(dst + off, slices[i].a_mat, nb);
-                off += nb;
+                memcpy(dst + off, slices[i].a_mat, na);
+                off += na;
                 eng->cached_b_off[i] = off;
                 memcpy(dst + off, slices[i].b_mat, nb);
                 off += nb;
                 eng->cached_layer[i] = slices[i].layer;
                 eng->cached_is_o[i]  = slices[i].is_o;
                 eng->cached_rank[i]  = slices[i].rank;
+                eng->cached_d_out[i] = d_out;
             }
-            eng->cached_lora_key = key;
+            eng->cached_lora_hash = lora_hash;
             eng->cached_lora_nslices = n_slices;
         }
 
@@ -990,8 +1012,9 @@ int zg_metal_forward_cartridge_xn(
         if (!eng->b_norm_f32 || [eng->b_norm_f32 length] < need_f32) {
             eng->b_norm_f32 = zg_buf_shared_alloc(eng->device, need_f32);
         }
-        if (!eng->b_lora_delta || [eng->b_lora_delta length] < need_f32) {
-            eng->b_lora_delta = zg_buf_priv_alloc(eng->device, need_f32);
+        size_t need_lora_delta = (size_t)eng->cap_tpad * 1024ULL * sizeof(float);
+        if (!eng->b_lora_delta || [eng->b_lora_delta length] < need_lora_delta) {
+            eng->b_lora_delta = zg_buf_priv_alloc(eng->device, need_lora_delta);
         }
         if (!eng->b_x0_f32 || !eng->b_x0kv || !eng->b_norm_f32 || !eng->b_lora_delta) {
             zg_set_err(err, errcap, "failed to allocate cartridge Metal scratch buffers");
@@ -1053,11 +1076,11 @@ int zg_metal_forward_cartridge_xn(
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
             }
 
-            /* Check Q-LoRA slices on this layer */
+            /* Check QKV-LoRA slices on this layer (full 1024-row Q+K+V delta) */
             uint32_t q_acc = 0u;
             for (int si = 0; si < eng->cached_lora_nslices; si++) {
                 if (eng->cached_layer[si] == l && eng->cached_is_o[si] == 0) {
-                    ZgLoraParams lp = {T, (uint32_t)eng->cached_rank[si], q_acc, 0u};
+                    ZgLoraParams lp = {T, (uint32_t)eng->cached_rank[si], q_acc, (uint32_t)eng->cached_d_out[si], 1024u, 0u};
                     [enc setComputePipelineState:eng->p_lora_delta];
                     [enc setBuffer:eng->b_act768_i8  offset:0 atIndex:0];
                     [enc setBuffer:eng->b_act_sc     offset:0 atIndex:1];
@@ -1065,7 +1088,7 @@ int zg_metal_forward_cartridge_xn(
                     [enc setBuffer:eng->b_lora_arena offset:eng->cached_b_off[si] atIndex:3];
                     [enc setBuffer:eng->b_lora_delta offset:0 atIndex:4];
                     [enc setBytes:&lp length:sizeof(lp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     q_acc = 1u;
                 }
             }
@@ -1165,7 +1188,7 @@ int zg_metal_forward_cartridge_xn(
             uint32_t o_acc = 0u;
             for (int si = 0; si < eng->cached_lora_nslices; si++) {
                 if (eng->cached_layer[si] == l && eng->cached_is_o[si] == 1) {
-                    ZgLoraParams lp = {T, (uint32_t)eng->cached_rank[si], o_acc, 0u};
+                    ZgLoraParams lp = {T, (uint32_t)eng->cached_rank[si], o_acc, (uint32_t)eng->cached_d_out[si], 768u, 0u};
                     [enc setComputePipelineState:eng->p_lora_delta];
                     [enc setBuffer:eng->b_act768_i8  offset:0 atIndex:0];
                     [enc setBuffer:eng->b_act_sc     offset:0 atIndex:1];

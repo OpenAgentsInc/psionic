@@ -51,10 +51,12 @@ typedef struct {
     int    has_o;
     int    rank_q;
     int    rank_o;
+    int    d_out_q; /* 1024 for w_qkv (768 Q + 128 K + 128 V) or 768 for legacy Q-only */
+    int    d_out_o; /* 768 for w_o */
     float *aq; /* [rank_q, 768] */
-    float *bq; /* [768, rank_q] (lora_scale pre-folded in ZCT1) */
+    float *bq; /* [d_out_q, rank_q] (lora_scale pre-folded in ZCT1) */
     float *ao; /* [rank_o, 768] */
-    float *bo; /* [768, rank_o] (lora_scale pre-folded in ZCT1) */
+    float *bo; /* [d_out_o, rank_o] (lora_scale pre-folded in ZCT1) */
 } ZgCartLoraLayer;
 
 typedef struct {
@@ -308,16 +310,22 @@ static int zg_cartridge_mount_file(ZgCartridgeBank *bank, const char *zct1_path)
         if (l < 0 || l >= 16 || rk <= 0) continue;
         if (dst->lora_rank == 0) dst->lora_rank = rk;
         if (sd.target == COAX_ZcLoraTarget_w_qkv) {
-            dst->lora[l].has_q  = 1;
-            dst->lora[l].rank_q = rk;
-            dst->lora[l].aq     = zg_dequant_q8_matrix(blob, sd.a_scales_off, sd.a_codes_off, rk, 768);
-            /* Only first 768 rows of B_qkv are non-zero (Q projection); K/V rows 768..1023 are zero */
-            dst->lora[l].bq     = zg_dequant_q8_matrix(blob, sd.b_scales_off, sd.b_codes_off, 768, rk);
+            int d_out = (int)sd.d_out;
+            if (d_out <= 0 || d_out > 1024) continue;
+            dst->lora[l].has_q   = 1;
+            dst->lora[l].rank_q  = rk;
+            dst->lora[l].d_out_q = d_out;
+            dst->lora[l].aq      = zg_dequant_q8_matrix(blob, sd.a_scales_off, sd.a_codes_off, rk, 768);
+            /* Load all d_out rows of B_qkv (1024 = 768 Q + 128 K + 128 V; legacy Q-only cartridges have 0s in 768..1023) */
+            dst->lora[l].bq      = zg_dequant_q8_matrix(blob, sd.b_scales_off, sd.b_codes_off, d_out, rk);
         } else if (sd.target == COAX_ZcLoraTarget_w_o) {
-            dst->lora[l].has_o  = 1;
-            dst->lora[l].rank_o = rk;
-            dst->lora[l].ao     = zg_dequant_q8_matrix(blob, sd.a_scales_off, sd.a_codes_off, rk, 768);
-            dst->lora[l].bo     = zg_dequant_q8_matrix(blob, sd.b_scales_off, sd.b_codes_off, 768, rk);
+            int d_out = (int)sd.d_out;
+            if (d_out <= 0 || d_out > 768) continue;
+            dst->lora[l].has_o   = 1;
+            dst->lora[l].rank_o  = rk;
+            dst->lora[l].d_out_o = d_out;
+            dst->lora[l].ao      = zg_dequant_q8_matrix(blob, sd.a_scales_off, sd.a_codes_off, rk, 768);
+            dst->lora[l].bo      = zg_dequant_q8_matrix(blob, sd.b_scales_off, sd.b_codes_off, d_out, rk);
         }
     }
 
@@ -440,15 +448,17 @@ static int32_t zg_cls_query_token(const char *cart_id) {
     return (cart_id && strstr(cart_id, "route") != NULL) ? 32752 : 32754;
 }
 
-/* Apply surgical rank-R LoRA delta: out[t, 0..767] += (in[t] @ A^T) @ B^T
-   (B already contains lora_scale from ZCT1 export). */
+/* Apply surgical rank-R LoRA delta: out[t, 0..d_out-1] += (in[t] @ A^T) @ B^T
+   where A is [R, 768], B is [d_out, R] (lora_scale pre-folded in ZCT1).
+   For w_qkv, d_out = 1024 (Q 0..767, K 768..895, V 896..1023); for w_o, d_out = 768. */
 static void zg_apply_lora_delta_f32(
     const float *in, int in_stride,
     float *out, int out_stride,
     const float *a_mat, const float *b_mat,
-    int T, int R
+    int T, int R, int d_out
 ) {
-    const int D = 768;
+    const int D_IN = 768;
+    if (T <= 0 || R <= 0 || R > 32 || d_out <= 0 || d_out > out_stride) return;
 #if defined(PSIONIC_ZEALOT_METAL)
     if (T >= 24) {
         dispatch_apply((size_t)((T + 7) / 8), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t blk) {
@@ -458,12 +468,12 @@ static void zg_apply_lora_delta_f32(
                 const float *xr = in + (size_t)t * (size_t)in_stride;
                 float *yr = out + (size_t)t * (size_t)out_stride;
                 for (int r = 0; r < R; r++) {
-                    const float *ar = a_mat + (size_t)r * D;
+                    const float *ar = a_mat + (size_t)r * D_IN;
                     float s = 0.0f;
-                    for (int d = 0; d < D; d++) s += xr[d] * ar[d];
+                    for (int d = 0; d < D_IN; d++) s += xr[d] * ar[d];
                     u[r] = s;
                 }
-                for (int d = 0; d < D; d++) {
+                for (int d = 0; d < d_out; d++) {
                     const float *br = b_mat + (size_t)d * R;
                     float s = 0.0f;
                     for (int r = 0; r < R; r++) s += u[r] * br[r];
@@ -479,12 +489,12 @@ static void zg_apply_lora_delta_f32(
         const float *xr = in + (size_t)t * (size_t)in_stride;
         float *yr = out + (size_t)t * (size_t)out_stride;
         for (int r = 0; r < R; r++) {
-            const float *ar = a_mat + (size_t)r * D;
+            const float *ar = a_mat + (size_t)r * D_IN;
             float s = 0.0f;
-            for (int d = 0; d < D; d++) s += xr[d] * ar[d];
+            for (int d = 0; d < D_IN; d++) s += xr[d] * ar[d];
             u[r] = s;
         }
-        for (int d = 0; d < D; d++) {
+        for (int d = 0; d < d_out; d++) {
             const float *br = b_mat + (size_t)d * R;
             float s = 0.0f;
             for (int r = 0; r < R; r++) s += u[r] * br[r];
@@ -538,10 +548,12 @@ static int zg_forward_cartridges_xn(
             for (int l = 0; l < 16; l++) {
                 const ZgCartLoraLayer *ll = &active_carts[ci]->lora[l];
                 if (ll->has_q && ll->aq && ll->bq && ns < 512) {
-                    slices[ns++] = (ZgMetalLoraSlice){l, 0, ll->rank_q, ll->aq, ll->bq};
+                    int d_out = ll->d_out_q > 0 ? ll->d_out_q : 1024;
+                    slices[ns++] = (ZgMetalLoraSlice){l, 0, ll->rank_q, d_out, ll->aq, ll->bq};
                 }
                 if (ll->has_o && ll->ao && ll->bo && ns < 512) {
-                    slices[ns++] = (ZgMetalLoraSlice){l, 1, ll->rank_o, ll->ao, ll->bo};
+                    int d_out = ll->d_out_o > 0 ? ll->d_out_o : 768;
+                    slices[ns++] = (ZgMetalLoraSlice){l, 1, ll->rank_o, d_out, ll->ao, ll->bo};
                 }
             }
         }
@@ -635,7 +647,8 @@ static int zg_forward_cartridges_xn(
             for (int ci = 0; ci < n_active; ci++) {
                 const ZgCartLoraLayer *ll = &active_carts[ci]->lora[l];
                 if (ll->has_q && ll->aq && ll->bq) {
-                    zg_apply_lora_delta_f32(hn_f32, D, qkv, 1024, ll->aq, ll->bq, T, ll->rank_q);
+                    int d_out = ll->d_out_q > 0 ? ll->d_out_q : 1024;
+                    zg_apply_lora_delta_f32(hn_f32, D, qkv, 1024, ll->aq, ll->bq, T, ll->rank_q, d_out);
                 }
             }
         }
@@ -769,7 +782,8 @@ static int zg_forward_cartridges_xn(
             for (int ci = 0; ci < n_active; ci++) {
                 const ZgCartLoraLayer *ll = &active_carts[ci]->lora[l];
                 if (ll->has_o && ll->ao && ll->bo) {
-                    zg_apply_lora_delta_f32(att_o, D, x, D, ll->ao, ll->bo, T, ll->rank_o);
+                    int d_out = ll->d_out_o > 0 ? ll->d_out_o : 768;
+                    zg_apply_lora_delta_f32(att_o, D, x, D, ll->ao, ll->bo, T, ll->rank_o, d_out);
                 }
             }
         }
