@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -712,11 +713,11 @@ static void zg_cpu_gemm_i8_strided(
             int t_end = (tb + 16 < T) ? (tb + 16) : T;
             for (int n = n_beg; n < n_lim; n += 4) {
                 if (n + 4 <= n_lim) {
+#if defined(__ARM_FEATURE_DOTPROD)
                     const int8_t *w0 = W_i8 + (size_t)(n + 0) * K_stride;
                     const int8_t *w1 = W_i8 + (size_t)(n + 1) * K_stride;
                     const int8_t *w2 = W_i8 + (size_t)(n + 2) * K_stride;
                     const int8_t *w3 = W_i8 + (size_t)(n + 3) * K_stride;
-#if defined(__ARM_FEATURE_DOTPROD)
                     float32x4_t ws = vld1q_f32(w_sc + n);
                     int t0 = tb;
                     for (; t0 + 4 <= t_end; t0 += 4) {
