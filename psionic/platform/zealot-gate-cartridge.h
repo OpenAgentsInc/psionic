@@ -374,7 +374,7 @@ static int zg_cartridge_mount_dir(ZgCartridgeBank *bank, const char *dir_path) {
                 if (sde->d_name[0] == '.') continue;
                 if (!zg_str_ends_with(sde->d_name, ".zct1")) continue;
                 char sfull[4096];
-                snprintf(sfull, sizeof(sfull), "%s/%s", full, sde->d_name);
+                snprintf(sfull, sizeof(sfull), "%.3800s/%.255s", full, sde->d_name);
                 paths[n_paths++] = strdup(sfull);
             }
             closedir(sub);

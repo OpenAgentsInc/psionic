@@ -2708,7 +2708,8 @@ static void *zg_http_conn_worker(void *arg) {
             if (cb) {
                 zg_format_cartridges_list_json(cb, &sb);
             } else {
-                sb_append(&sb, "{\"ok\":true,\"base_trunk_loaded\":false,\"cartridge_count\":0,\"cartridges\":[]}", 77);
+                static const char empty_carts[] = "{\"ok\":true,\"base_trunk_loaded\":false,\"cartridge_count\":0,\"cartridges\":[]}";
+                sb_append(&sb, empty_carts, sizeof(empty_carts) - 1);
             }
             send_http_json(cfd, 200, "OK", sb.data, sb.len);
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/zealot/cartridge") == 0) {
@@ -2716,7 +2717,8 @@ static void *zg_http_conn_worker(void *arg) {
             if (cb) {
                 zg_handle_cartridge_http(m, cb, body, blen, &sb);
             } else {
-                sb_append(&sb, "{\"ok\":false,\"error\":\"cartridge_bank_uninitialized\"}", 51);
+                static const char uninit_carts[] = "{\"ok\":false,\"error\":\"cartridge_bank_uninitialized\"}";
+                sb_append(&sb, uninit_carts, sizeof(uninit_carts) - 1);
             }
             send_http_json(cfd, 200, "OK", sb.data, sb.len);
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/props") == 0 || strcmp(path, "/server_info") == 0)) {
