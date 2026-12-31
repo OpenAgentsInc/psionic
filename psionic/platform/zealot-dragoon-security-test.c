@@ -437,6 +437,44 @@ static void test_lora_bqkv_1024_and_parity(void) {
     printf("[pass] B_qkv 1024-row Q+K+V LoRA & Q-only backward compat (cpu_kv_delta=%.4f)\n", cpu_kv_delta);
 }
 
+static void test_json_unescape_utf8(void) {
+    char buf[128];
+    const char *aft = NULL;
+
+    /* 1. Vitest symbols \u2713 (✓) and \u00d7 (×) + ASCII escapes */
+    const char *s1 = "\"\\u2713 pass\\n\\u00d7 fail\\t\\b\\f\\\"\\\\\\/\"";
+    int n1 = j_unescape_str(s1, s1 + strlen(s1), buf, sizeof(buf), &aft);
+    const char *exp1 = "\xe2\x9c\x93 pass\n\xc3\x97 fail\t\b\f\"\\/";
+    assert(n1 == (int)strlen(exp1));
+    assert(strcmp(buf, exp1) == 0);
+    assert(aft == s1 + strlen(s1));
+
+    /* 2. UTF-16 surrogate pair \uD83D\uDE00 (U+1F600 -> F0 9F 98 80) */
+    const char *s2 = "\"ok \\uD83D\\uDE00!\"";
+    int n2 = j_unescape_str(s2, s2 + strlen(s2), buf, sizeof(buf), NULL);
+    const char *exp2 = "ok \xf0\x9f\x98\x80!";
+    assert(n2 == (int)strlen(exp2));
+    assert(strcmp(buf, exp2) == 0);
+
+    /* 3. Lone surrogate -> U+FFFD replacement char, malformed \uZZ -> safe no-OOB */
+    const char *s3 = "\"\\uD800x\\u12\"";
+    int n3 = j_unescape_str(s3, s3 + strlen(s3), buf, sizeof(buf), NULL);
+    const char *exp3 = "\xef\xbf\xbd" "xu12";
+    assert(n3 == (int)strlen(exp3));
+    assert(strcmp(buf, exp3) == 0);
+
+    /* 4. Tight buffer cap never splits a multi-byte UTF-8 sequence or overflows */
+    char tiny[3] = {0};
+    const char *s4 = "\"\\u2713\"";
+    int n4 = j_unescape_str(s4, s4 + strlen(s4), tiny, sizeof(tiny), NULL);
+    assert(n4 == 0 && tiny[0] == '\0');
+    const char *s5 = "\"a\\u2713\"";
+    int n5 = j_unescape_str(s5, s5 + strlen(s5), tiny, sizeof(tiny), NULL);
+    assert(n5 == 1 && strcmp(tiny, "a") == 0);
+
+    printf("[pass] JSON j_unescape_str RFC 8259 \\uXXXX + surrogate pairs + bounds\n");
+}
+
 int main(void) {
     test_dragoon_bounds();
     test_zq8l_repack_scales();
@@ -445,6 +483,7 @@ int main(void) {
     test_cartridge_find_strict();
     test_cls_query_token_contract();
     test_lora_bqkv_1024_and_parity();
-    printf("[ALL 7 SECURITY & BOUNDS TESTS PASSED]\n");
+    test_json_unescape_utf8();
+    printf("[ALL 8 SECURITY & BOUNDS TESTS PASSED]\n");
     return 0;
 }

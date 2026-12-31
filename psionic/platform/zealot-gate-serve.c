@@ -1745,6 +1745,51 @@ static const char *j_skip_val(const char *p, const char *end) {
     return p;
 }
 
+static int j_hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+static int j_parse_hex4(const char *p, const char *end, uint32_t *out) {
+    if (p + 4 > end) return -1;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int h = j_hex_val(p[i]);
+        if (h < 0) return -1;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *out = v;
+    return 0;
+}
+
+static void j_emit_utf8(char *dst, size_t cap, size_t *w, uint32_t cp) {
+    if (cap <= 1) return;
+    if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
+    if (cp <= 0x7Fu) {
+        if (*w + 1 < cap) dst[(*w)++] = (char)cp;
+    } else if (cp <= 0x7FFu) {
+        if (*w + 2 < cap) {
+            dst[(*w)++] = (char)(0xC0u | (cp >> 6));
+            dst[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0xFFFFu) {
+        if (*w + 3 < cap) {
+            dst[(*w)++] = (char)(0xE0u | (cp >> 12));
+            dst[(*w)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    } else if (cp <= 0x10FFFFu) {
+        if (*w + 4 < cap) {
+            dst[(*w)++] = (char)(0xF0u | (cp >> 18));
+            dst[(*w)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            dst[(*w)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[(*w)++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+}
+
 static int j_unescape_str(const char *p, const char *end, char *dst, size_t cap, const char **after) {
     p = j_skip_ws(p, end);
     if (p >= end || *p != '"') return -1;
@@ -1757,7 +1802,26 @@ static int j_unescape_str(const char *p, const char *end, char *dst, size_t cap,
             if (e == 'n') c = '\n';
             else if (e == 'r') c = '\r';
             else if (e == 't') c = '\t';
-            else c = e;
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == 'u') {
+                uint32_t cp = 0;
+                if (j_parse_hex4(p, end, &cp) == 0) {
+                    p += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        uint32_t low = 0;
+                        if (j_parse_hex4(p + 2, end, &low) == 0 && low >= 0xDC00u && low <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                            p += 6;
+                        }
+                    }
+                    j_emit_utf8(dst, cap, &w, cp);
+                    continue;
+                }
+                c = 'u';
+            } else {
+                c = e;
+            }
         }
         if (w + 1 < cap) dst[w++] = c;
     }
@@ -3020,6 +3084,7 @@ static int run_bench_and_parity(ZgModel *m, int check_only) {
 int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    signal(SIGPIPE, SIG_IGN);
 
     const char *model_path          = NULL;
     const char *zbpe_path           = NULL;
